@@ -28,14 +28,14 @@ import { parseSince } from "./changes";
 import { NflData, sleeperTeam } from "./nflverse/stats";
 import { injuryOutlooks } from "./injuries/outlook";
 import { type NewsItem, latestHeadlines, newsLine, playerNews, practiceFromNews, practiceLine, type PracticeNews, roleSignal } from "./news";
-import { waiverSchedule, waiverStatuses } from "./waivers";
+import { firstCountedWeek, publicStatus, resolveAvailable, statusLabel, teamKickoffs, waiverSchedule, waiverStatuses } from "./waivers";
 import { activeIds, computedRecords, loadSeason, recordString, runOdds } from "./playoffs";
 import { sleeper, type Roster, type Transaction } from "./sleeper";
 
 export { fmt };
 
 export const SERVER_NAME = "sleeper-fantasy";
-export const SERVER_VERSION = "1.11.1";
+export const SERVER_VERSION = "1.12.0";
 
 /**
  * Server instructions sent to every MCP client. The second half matters as much
@@ -589,7 +589,7 @@ export function createServer(env: Env): McpServer {
 								const sig = h ? roleSignal(h.title) : null;
 								return { ...(h ? { news: newsLine(h) } : {}), ...(sig ? { role_news: sig.kind === "negative" ? `Warning: ${sig.reason}` : sig.reason } : {}) };
 							})(),
-							...(waivers.get(t.player_id) ? { waiver: waivers.get(t.player_id) } : {}),
+							...(waivers.get(t.player_id) ? { waiver: publicStatus(waivers.get(t.player_id)) } : {}),
 							...(!onlyAvail && owned.has(t.player_id) ? { rostered_by: lc.team(owned.get(t.player_id)!).owner } : {}),
 						};
 					});
@@ -658,7 +658,7 @@ export function createServer(env: Env): McpServer {
 						...(p.depth ? { depth: p.depth } : {}),
 						...(p.injury_start ? { injured_since: p.injury_start } : {}),
 						...(p.status ? { status: p.status } : {}),
-						league_status: owned.has(p.id) ? lc.team(owned.get(p.id)!).owner : statuses.get(p.id)?.status === "on waivers" ? `on waivers until ${statuses.get(p.id)!.clears_after} (claim)` : "free agent",
+						league_status: statusLabel(owned.has(p.id) ? lc.team(owned.get(p.id)!).owner : undefined, statuses.get(p.id)),
 						...(pool.size ? { proj_week: pool.get(p.id)?.pts ?? 0 } : {}),
 					}));
 				return ok(hidden && !rows.length ? { players: rows, teamless_hidden: hidden, note: "Players with no NFL team (unsigned or retired) are hidden; pass include_teamless: true to see them." } : rows);
@@ -710,7 +710,7 @@ export function createServer(env: Env): McpServer {
 			),
 		);
 		const nflCtx = await nflCtxP;
-		const rows = players.map((p, i) => {
+		const rows0 = players.map((p, i) => {
 			const c = nflCtx.get(p.id);
 			return {
 				player: fmt(p),
@@ -747,6 +747,7 @@ export function createServer(env: Env): McpServer {
 				...(news[i]!.length ? { news: news[i]!.map((n) => newsLine(n)) } : {}),
 			};
 		});
+		const rows = await resolveAvailable(lc, rows0, (r) => r.id);
 		return { week: w, through_week: Math.max(w, through), repl, rows, vals, players, dynasty: dynasty && hasAdp, fantasypros_used: !!market?.fantasypros_used, fantasypros_scraped: market?.fantasypros_scraped ?? null, format: market?.format ?? null };
 	}
 
@@ -831,7 +832,7 @@ export function createServer(env: Env): McpServer {
 			description:
 				"Evaluate a trade under this league's scoring: rest-of-season projected points and value over replacement given vs received (superflex-aware, so QBs carry their real value), plus the effect on this week's optimal lineup for both teams. In dynasty leagues it also compares long-term market value (FantasyPros superflex dynasty ranks blended with Sleeper dynasty ADP, weighted 80/20 toward FantasyPros in-season, plus draft picks) and gives separate win-now and long-term verdicts. " +
 				"The verdicts inherit Sleeper's projections and ADP, which lag injuries, suspensions and role changes: before pitching a trade, check each player's verify list and current news, " +
-				"and check trade_review_days (get_league_settings) before saying it helps this week.",
+				"Scoring starts at the first week the trade can clear: accept time (accept_at, default now) plus the league's trade_review_days, compared with each player's kickoff; a week whose games start before it clears doesn't count (lineup, rest-of-season totals and playoff odds). Pass effective_week to override.",
 			inputSchema: z.object({
 				give: z.array(z.string()).max(8).optional().describe("Players you send (names or ids)."),
 				get: z.array(z.string()).max(8).optional().describe("Players you receive (names or ids)."),
@@ -839,17 +840,32 @@ export function createServer(env: Env): McpServer {
 				get_picks: z.array(pickSchema).max(6).optional().describe("Draft picks you receive."),
 				team: z.string().optional().describe("Whose side 'give' is. Default: the configured user ('me')."),
 				focus: z.enum(["win_now", "balanced", "long_term"]).optional().describe("win_now hides dynasty values (default from DEFAULT_TRADE_FOCUS)."),
+				accept_at: z.string().optional().describe("When the partner would accept, ISO time (e.g. '2026-11-23T12:00-05:00'). Default now. The trade clears trade_review_days later."),
+				effective_week: z.number().int().min(1).max(18).optional().describe("First week the trade counts for, overriding the computed one."),
 			}),
 			annotations: READ_ONLY,
 		},
-		async ({ give: giveIn, get: getIn, give_picks, get_picks, team, focus }) => {
+		async ({ give: giveIn, get: getIn, give_picks, get_picks, team, focus, accept_at, effective_week }) => {
 			try {
 				const give = giveIn ?? [];
 				const get = getIn ?? [];
 				if (!give.length && !give_picks?.length) return fail("Nothing given: pass give and/or give_picks.");
 				if (!get.length && !get_picks?.length) return fail("Nothing received: pass get and/or get_picks.");
 				const lc = await ctx();
-				const v = await valuations(lc, [...give, ...get], undefined, false);
+				// First week the trade can count: it clears trade_review_days after acceptance, and a player
+				// whose game kicks off before then plays that week for his old team (Nov 19: Lawrence's week 11
+				// counted for a trade meant to clear for week 12).
+				const reviewRaw = (lc.league.settings as Record<string, unknown>).trade_review_days;
+				const reviewDays = typeof reviewRaw === "number" ? reviewRaw : Number(reviewRaw ?? NaN);
+				const acceptMs = accept_at ? Date.parse(accept_at) : Date.now();
+				if (accept_at && !Number.isFinite(acceptMs)) return fail(`accept_at "${accept_at}" isn't a date/time (use ISO, e.g. 2026-11-23T12:00-05:00).`);
+				const clearsMs = acceptMs + (Number.isFinite(reviewDays) ? reviewDays : 0) * 86_400_000;
+				const tradeIds = [...give, ...get].map((q) => lc.players.resolve(q));
+				const kicks = await teamKickoffs(lc, [lc.week, lc.week + 1, lc.week + 2, lc.week + 3].filter((w) => w >= 1 && w <= 18)).catch(() => []);
+				const perPlayer = tradeIds.map((p) => firstCountedWeek(p.team, kicks, clearsMs));
+				const computedWeek = kicks.length ? Math.max(lc.week, ...perPlayer.map((w) => w ?? lc.week + 1)) : lc.week;
+				const effWeek = effective_week ?? computedWeek;
+				const v = await valuations(lc, [...give, ...get], effWeek, false);
 				const prefs = readPrefs(env, lc.players);
 				// Picks only have dynasty value, so a pick trade always shows it.
 				const hide = v.dynasty && (focus ?? prefs.focus) === "win_now" && !give_picks?.length && !get_picks?.length;
@@ -897,7 +913,7 @@ export function createServer(env: Env): McpServer {
 						const overrides = new Map<number, string[]>([[mine.roster_id, swap(mine, giveIds, getIds)]]);
 						if (partner) overrides.set(partner.roster_id, swap(partner, getIds, giveIds));
 						const before = runOdds(lc, season);
-						const after = runOdds(lc, season, overrides);
+						const after = runOdds(lc, season, overrides, undefined, effWeek);
 						const pair = (id: number) => ({ before: before.odds.get(id)!.playoffs, after: after.odds.get(id)!.playoffs, change: round(after.odds.get(id)!.playoffs - before.odds.get(id)!.playoffs, 1) });
 						playoffOdds = { you: pair(mine.roster_id), ...(partner ? { partner: pair(partner.roster_id) } : {}), weeks: `${season.weeks[0]}-${season.regEnd}` };
 					}
@@ -929,6 +945,12 @@ export function createServer(env: Env): McpServer {
 					from_perspective_of: lc.team(mine.roster_id).owner,
 					...(partner ? { partner: lc.team(partner.roster_id).owner } : {}),
 					weeks: `${v.week}-${v.through_week}`,
+					counts_from_week: {
+						week: effWeek,
+						basis: effective_week
+							? "effective_week given"
+							: `accepted ${eastern(acceptMs)}${Number.isFinite(reviewDays) ? ` + ${reviewDays}-day review = clears ${eastern(clearsMs)}` : " (trade_review_days not reported: assumed to clear on acceptance)"}; first week every player's kickoff comes after that${effWeek > lc.week ? `, so week ${lc.week} isn't counted` : ""}. The commissioner can process it early.`,
+					},
 					give: hide ? g.map(withoutDynasty) : g,
 					get: hide ? r.map(withoutDynasty) : r,
 					...(givePicks.length ? { give_picks: givePicks.map(({ warning: _w, ...p }) => p) } : {}),
@@ -944,7 +966,7 @@ export function createServer(env: Env): McpServer {
 						...(!hide && v.dynasty && v.format && Object.values(v.format.multipliers).some((m) => m !== 1) ? { format_adjustment: { multipliers: v.format.multipliers, by_position: v.format.by_position, standard: v.format.standard, based_on: v.format.based_on } } : {}),
 					...(pool.size
 						? {
-								lineup_this_week: {
+								[effWeek === lc.week ? "lineup_this_week" : `lineup_week_${effWeek}`]: {
 									you: lineup(mine, giveIds, getIds),
 									...(partner ? { partner: lineup(partner, getIds, giveIds) } : {}),
 								},

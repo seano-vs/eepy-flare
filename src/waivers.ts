@@ -146,7 +146,7 @@ export function nextMainRun(after: number, main: MainRun): number {
  * kickoff he can only be claimed (FAAB, processed in that run), not added for $0. This league's
  * transactions bear it out: of 68 completed free-agent adds through week 10, none came between a
  * player's kickoff and the next Wednesday run, and every Wednesday add came after the 10:05 AM ET
- * run. A bye or a game not yet started leaves him free. Pure; exported for tests.
+ * run. A game not yet started leaves him free; for byes see holdStarts. Pure; exported for tests.
  */
 export function gameHold(kickoffs: number[], now: number, main: MainRun): { kickoff: number; until: number } | null {
 	const started = kickoffs.filter((k) => k <= now).sort((a, b) => b - a)[0];
@@ -155,21 +155,44 @@ export function gameHold(kickoffs: number[], now: number, main: MainRun): { kick
 	return now < until ? { kickoff: started, until } : null;
 }
 
-/** Kickoff instants by Sleeper team for the regular-season weeks given (from the nflverse schedule). */
-export async function teamKickoffs(lc: LeagueContext, weeks: number[]): Promise<Map<string, number[]>> {
-	const out = new Map<string, number[]>();
+/** One week's kickoffs: the week's first and last, and each playing team's (Sleeper abbreviations). */
+export interface WeekKickoffs {
+	week: number;
+	first: number;
+	last: number;
+	byTeam: Map<string, number>;
+}
+
+/** Kickoff instants for the regular-season weeks given (from the schedule, live times merged in). */
+export async function teamKickoffs(lc: LeagueContext, weeks: number[]): Promise<WeekKickoffs[]> {
+	const out: WeekKickoffs[] = [];
 	const nfl = NflData.from(lc.env, lc.season);
 	for (const w of weeks) {
+		const byTeam = new Map<string, number>();
 		for (const g of await nfl.games(w).catch(() => [])) {
 			if (g.game_type && g.game_type !== "REG") continue;
 			const [y, mo, d] = String(g.gameday ?? "").split("-").map(Number);
 			const [h, mi] = String(g.gametime ?? "").split(":").map(Number);
 			if (!y || !mo || !d || h == null || Number.isNaN(h)) continue;
 			const k = zonedEpoch(y, mo, d, h, mi ?? 0, "America/New_York");
-			for (const t of [sleeperTeam(g.home_team), sleeperTeam(g.away_team)]) if (t) out.set(t, [...(out.get(t) ?? []), k]);
+			for (const t of [sleeperTeam(g.home_team), sleeperTeam(g.away_team)]) if (t) byTeam.set(t, k);
 		}
+		if (byTeam.size) out.push({ week: w, first: Math.min(...byTeam.values()), last: Math.max(...byTeam.values()), byTeam });
 	}
 	return out;
+}
+
+/**
+ * The instants that start a game hold for a player on `team`: his team's kickoff each week, or,
+ * when his team doesn't play that week (bye, or no NFL team), the week's last kickoff. This
+ * league's history bounds it: bye-week players were added for $0 after that week's first kickoffs
+ * (Treylon Burks, WAS bye, Thu Oct 22 9:10 PM ET after TNF; Devin Singletary, NYG bye, Sun Nov 1
+ * 5:07 PM ET), yet on Tue Nov 17 Sleeper held week-10 bye players (Jalon Daniels and other TB
+ * players) until the Wednesday run. So the hold starts after Sunday afternoon and by Tuesday; the
+ * week's last kickoff (Monday night) is the earliest time consistent with both. Pure; exported for tests.
+ */
+export function holdStarts(team: string | null | undefined, weeks: WeekKickoffs[]): number[] {
+	return weeks.map((w) => (team && w.byTeam.get(team)) || w.last);
 }
 
 export interface WaiverStatus {
@@ -182,12 +205,35 @@ export interface WaiverStatus {
 	clears_after?: string;
 	/** What to do: a FAAB claim, or add now. */
 	how?: string;
+	/** When he can be acquired (ms): now for a free agent, else when the claim processes. Internal; strip before output. */
+	available_ms?: number;
+}
+
+/** A WaiverStatus without its internal fields, for output. */
+export const publicStatus = (w: WaiverStatus | undefined): WaiverStatus | undefined => {
+	if (!w) return w;
+	const { available_ms: _a, ...rest } = w;
+	return rest;
+};
+
+/**
+ * The first week a player acquired at `availableAt` can score for you (pure; exported for tests):
+ * the first week whose kickoff for his team (the week's first kickoff on a bye) comes after it.
+ * A claim placed Friday of week 11 processes Wednesday of week 12, so week 11 can't count.
+ */
+export function firstCountedWeek(team: string | null | undefined, weeks: WeekKickoffs[], availableAt: number): number | null {
+	for (const w of [...weeks].sort((a, b) => a.week - b.week)) {
+		const k = (team && w.byTeam.get(team)) || w.first;
+		if (k > availableAt) return w.week;
+	}
+	return null;
 }
 
 /**
  * For unrostered players: on waivers if dropped within the league's clear window, or if his team
  * has kicked off this week and the next main run hasn't happened (gameHold); else a free agent.
- * With both, he clears at the later time. Teamless players and teams on bye have no game hold.
+ * With both, he clears at the later time. A bye (or no NFL team) holds him from the week's last
+ * kickoff, like a game that has started (holdStarts).
  */
 export async function waiverStatuses(lc: LeagueContext, playerIds: string[]): Promise<Map<string, WaiverStatus>> {
 	const out = new Map<string, WaiverStatus>();
@@ -199,7 +245,7 @@ export async function waiverStatuses(lc: LeagueContext, playerIds: string[]): Pr
 	// Last week's games too: Sunday's kickoffs hold players until Wednesday, after Sleeper's week has rolled over.
 	const [schedule, kicks] = await Promise.all([
 		waiverSchedule(lc).catch(() => null),
-		teamKickoffs(lc, [lc.week - 1, lc.week].filter((w) => w >= 1)).catch(() => new Map<string, number[]>()),
+		teamKickoffs(lc, [lc.week - 1, lc.week].filter((w) => w >= 1)).catch(() => [] as WeekKickoffs[]),
 	]);
 	const main = schedule?.main_pt ?? { weekday: "Wednesday", hour: Number(lc.league.settings.daily_waivers_hour ?? 7), minute: 5 };
 	for (const id of playerIds) {
@@ -209,9 +255,9 @@ export async function waiverStatuses(lc: LeagueContext, playerIds: string[]): Pr
 		const at = last ? (last.status_updated ?? last.created) : null;
 		const dropHold = last && at && now < at + clearDays * 86_400_000 ? at + clearDays * 86_400_000 : null;
 		const team = lc.players.get(id)?.team;
-		const game = team ? gameHold(kicks.get(team) ?? [], now, main) : null;
+		const game = gameHold(holdStarts(team, kicks), now, main);
 		if (dropHold == null && !game) {
-			out.set(id, { status: "free agent", how: "Free agent: add now for $0." });
+			out.set(id, { status: "free agent", how: "Free agent: add now for $0.", available_ms: now });
 			continue;
 		}
 		const until = Math.max(dropHold ?? 0, game?.until ?? 0);
@@ -221,7 +267,31 @@ export async function waiverStatuses(lc: LeagueContext, playerIds: string[]): Pr
 			...(dropHold != null ? { dropped_by: lc.team(last!.drops![id]!).owner, dropped_at: eastern(at!) } : {}),
 			clears_after: eastern(until),
 			how: `FAAB claim (with a drop if your roster is full), processed in the run at ${eastern(game?.until ?? until)}; he can't be added for $0 before ${eastern(until)}.`,
+			available_ms: game?.until ?? until,
 		});
 	}
 	return out;
+}
+
+/** The one league_status string every tool prints: the owner, "free agent", or the claim window. */
+export function statusLabel(owner: string | undefined, w: WaiverStatus | undefined): string {
+	if (owner) return owner;
+	if (!w) return "unrostered (waiver status unavailable)";
+	return w.status === "on waivers" ? `on waivers until ${w.clears_after} (claim)` : "free agent";
+}
+
+/** league_status for each player (owner, free agent, or on waivers until ...). Never throws. */
+export async function leagueStatuses(lc: LeagueContext, ids: (string | undefined)[]): Promise<Map<string, string>> {
+	const owned = lc.ownership();
+	const want = [...new Set(ids.filter((x): x is string => !!x))];
+	const w = await waiverStatuses(lc, want.filter((id) => !owned.has(id))).catch(() => new Map<string, WaiverStatus>());
+	return new Map(want.map((id) => [id, statusLabel(owned.has(id) ? lc.team(owned.get(id)!).owner : undefined, w.get(id))]));
+}
+
+/** Replace the "available" placeholder on rows with the real league_status. */
+export async function resolveAvailable<T extends Record<string, unknown>>(lc: LeagueContext, rows: T[], idOf: (r: T, i: number) => string | undefined): Promise<T[]> {
+	const ids = rows.map((r, i) => (r.league_status === "available" ? idOf(r, i) : undefined));
+	if (!ids.some(Boolean)) return rows;
+	const st = await leagueStatuses(lc, ids);
+	return rows.map((r, i) => (ids[i] && st.has(ids[i]!) ? { ...r, league_status: st.get(ids[i]!)! } : r));
 }

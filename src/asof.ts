@@ -153,6 +153,10 @@ export async function asOf(lc: LeagueContext, sources: Source[], opts: AsOfOptio
 			};
 			if (want.has("stats") || want.has("usage")) out.nflverse_stats = `box scores and snaps through the latest completed week; player_week ${synced("player_week")}`;
 			if (want.has("lines")) out.vegas_lines = `nflverse schedule file, ${synced("games", STALE_HOURS.lines)}; lines move through the week`;
+			if (want.has("lines")) {
+				const k = await lc.env.NFL_DB.prepare("SELECT MAX(checked_at) AS t FROM nfl_live_games WHERE season = ?").bind(lc.season).first<string>("t").catch(() => null);
+				out.kickoffs = k ? `ESPN scoreboard, checked ${stamp(k, now, 3)}; overrides nflverse's times (flex changes)` : "nflverse schedule file only (live ESPN times not synced yet)";
+			}
 			if (want.has("rankings")) {
 				const d = await nfl.ecrDate().catch(() => null);
 				if (d) out.fantasypros = dateStamp(d, now, STALE_HOURS.rankings);

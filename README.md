@@ -354,8 +354,8 @@ Since 1.6:
   claimed with FAAB, not added for $0. This league's transactions through week 10 confirm it: none
   of 70 completed free-agent adds came between a player's kickoff and the next Wednesday run, and
   every Wednesday add came after the run. `waiverStatuses` combines this hold with the drop clear
-  window and reports the later release time. Players whose team hasn't kicked off this week, is on
-  bye, or who have no team stay free agents. `get_faab_advice`, trending adds, `search_players`
+  window and reports the later release time. Players whose team hasn't kicked off this week stay
+  free agents; byes are covered in 1.12 below. `get_faab_advice`, trending adds, `search_players`
   (`league_status`), `get_team_needs` (`best_available_adds`, renamed from `best_free_agent_adds`)
   and `get_opportunity_leaders` all show either "free agent: add now" or "on waivers until …
   (claim)". Lock-timeline pivots only list players who are free agents right now.
@@ -371,6 +371,40 @@ Since 1.6:
   shows them, else at the swap price. FAAB value starts from the next week to be played: Sleeper's
   `display_week` stays on the finished week until Wednesday. Lineup value doesn't model injury
   risk to your own starters (e.g. a backup as insurance for a Questionable QB).
+- **1.12 fixes (Nov 20 re-test).**
+  - *Live kickoff times.* nflverse's `games.csv` missed the Nov 9 flex: PIT @ PHI (week 11) still at
+    4:25, JAX @ NYG at 1:00. The hourly cron now reads ESPN's public scoreboard for last week through
+    three weeks out into `nfl_live_games`, and `NflData.games()` merges it in. Every tool reading the
+    schedule (schedule, lock timeline, waiver holds, weather) gets the live time. A moved game carries
+    `kickoff_moved` with nflverse's old time, and `as_of.kickoffs` says when ESPN was checked. ESPN's
+    final scores also mark games final before nflverse has them. Tested on the real week-11 feed.
+  - *One waiver status, and byes.* Every tool's `league_status` comes from one function (`project_player`
+    printed "available" for Anthony Richardson while FAAB advice had him on waivers). A player on bye,
+    or with no team, is held from the week's last kickoff until the main run. This league's history
+    bounds that: bye-week players were added for $0 after their week's first kickoffs (Treylon Burks,
+    Thu Oct 22 after TNF; Devin Singletary, Sun Nov 1 5:07 PM ET). But on Tue Nov 17, Sleeper held
+    week-10 bye players (Jalon Daniels and other TB players) until Wednesday. Both are fixtures in
+    `test/waivers.test.ts`. The Monday-night-to-Tuesday part of that window is inferred.
+  - *Weeks not played yet.* After Thursday's game, week 11 was the latest stats week for everyone, so
+    Sunday and Monday teams' players read `did_not_play` and lost a game from their recent windows.
+    Each player's window now ends at his team's last played week (`NflData.weekFrame`). `get_player_usage`
+    marks the pending week `not_played_yet` (or `stats_pending` when final but not loaded) and shows
+    `weeks_covered` per player. The same applies to role trends, waiver ranking and FAAB usage.
+  - *FAAB.* Value counts from the first week a pickup can play for you. A claim placed Friday of
+    week 11 processes Wednesday of week 12, so week 11 isn't counted. `pricing.counts_from_week` is
+    for a claim placed now, and each target's `value_to_you` has its own: a free agent added before
+    his kickoff counts this week. A confirmed starter's comps match on his as-starter projection, or
+    Sleeper's once it's within 80% of that, not his backup-role usage. Richardson went from $0/$0/$0
+    with no comps to $3/$8/$11. Headlines with a negated start ("Raiders feeling no pressure to start
+    Fernando Mendoza") no longer read as "in line to start". The suggested drop averages lineup loss
+    only over the weeks the player's team plays, so a bye doesn't make a regular look free to cut.
+  - *Trades.* `evaluate_trade` scores from the first week the trade can clear: acceptance (`accept_at`,
+    default now) plus `trade_review_days`, compared with each player's kickoff. `effective_week`
+    overrides it. Rest-of-season totals, the lineup and playoff odds all start there. The playoff
+    simulation applies the swapped rosters only from that week. Taylor + Darnold for Lawrence went
+    from +5.4 points of playoff odds (counting week 11) to +2.7.
+  - *find_trades.* No more dynasty-value exception letting a rebuilding partner lose up to 2 points
+    a week. The league restarts next season, so rebuilders get the same 0.5 cap as bubble teams.
 - **Checking the multipliers.** `node scripts/verify-format.mjs --through 9 --band 8` recomputes
   them with no shared code, from Sleeper's weekly stats and from nflverse's raw CSV, prints how
   they move with the starter count, and exits 1 on `--expect QB=1.248` mismatches.

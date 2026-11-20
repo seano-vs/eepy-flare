@@ -7,10 +7,10 @@ import { asOf } from "./asof";
 import { dynastyAdp, dynastyMarket, dynastyValue, isDynasty } from "./dynasty";
 import { LeagueContext } from "./league";
 import { isUnavailable, playerContext } from "./nflverse/context";
-import { waiverSchedule, waiverStatuses } from "./waivers";
+import { firstCountedWeek, nextMainRun, publicStatus, statusLabel, teamKickoffs, waiverSchedule, waiverStatuses, type WeekKickoffs } from "./waivers";
 import { rankWaiverTargets } from "./waiver-targets";
 import { readPrefs } from "./prefs";
-import { applyConfirmedStarter } from "./starters";
+import { CAUGHT_UP, applyConfirmedStarter } from "./starters";
 import { confirmedStart, latestHeadlines, newsLine, playerNews, roleSignal } from "./news";
 import { NflData, expectedPoints } from "./nflverse/stats";
 import { READ_ONLY, fail, fmt, ok } from "./result";
@@ -303,7 +303,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				const me = lc.myRoster();
 				const others = lc.rosters.filter((r) => r.roster_id !== me.roster_id).map(remaining).sort((a, b) => b - a);
 
-				const [claims, latest, maps] = await Promise.all([leagueClaims(lc), nfl.latestWeek(), nfl.idMaps()]);
+				const [claims, latest, maps, frame] = await Promise.all([leagueClaims(lc), nfl.latestWeek(), nfl.idMaps(), nfl.weekFrame().catch(() => null)]);
 				const scoring = lc.league.scoring_settings;
 				// Expected points per game for any player over [from, to].
 				const opp = latest ? await nfl.weekRange("nfl_opportunity", 1, latest) : [];
@@ -363,9 +363,19 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 					loadSeason(lc).catch(() => null),
 				]);
 				const myOdds = season?.schedule.length ? (runOdds(lc, season).odds.get(me.roster_id)?.playoffs ?? 0) / 100 : 1;
-				const regLeft = Math.max(0, playoffStart - fromWeek);
-				const playoffWeeks = Math.max(0, lastWeek - Math.max(fromWeek, playoffStart) + 1);
-				const weeksCounted = round(regLeft + playoffWeeks * myOdds, 1);
+				// Weeks a pickup can still score: from the first week he'd be yours before his kickoff. A claim
+				// placed Friday of week 11 processes at Wednesday's run, in week 12, so week 11 doesn't count.
+				const kicks = await teamKickoffs(lc, [...new Set([lc.week, ...weekNums])].filter((w) => w >= 1)).catch(() => [] as WeekKickoffs[]);
+				const weeksFrom = (start: number) => round(Math.max(0, playoffStart - start) + Math.max(0, lastWeek - Math.max(start, playoffStart) + 1) * myOdds, 1);
+				const mainPt = schedule?.main_pt ?? { weekday: "Wednesday", hour: Number(lc.league.settings.daily_waivers_hour ?? 7), minute: 5 };
+				const nextRun = nextMainRun(Date.now(), mainPt);
+				const claimWeek = firstCountedWeek(undefined, kicks, nextRun) ?? fromWeek + 1;
+				const startOf = (sid: string) => {
+					const w = waivers.get(sid);
+					const at = w?.available_ms ?? nextRun;
+					return Math.max(fromWeek, firstCountedWeek(lc.players.get(sid)?.team, kicks, at) ?? (w?.status === "free agent" ? fromWeek : claimWeek));
+				};
+				const weeksCounted = weeksFrom(claimWeek);
 				const activeOf = (r: Roster) => {
 					const res = new Set([...(r.reserve ?? []), ...(r.taxi ?? [])]);
 					return (r.players ?? []).filter((id) => !res.has(id));
@@ -389,10 +399,26 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				const reserve = reserveFor(myLeft, lastWeek - fromWeek);
 				const needsDrop = (me.players ?? []).length - (me.reserve ?? []).length - (me.taxi ?? []).length >= lc.league.roster_positions.length;
 				// Lowest-value droppable player: smallest drop in your best lineup, never an untouchable.
+				// Loss is averaged over the weeks his team plays, so a bye doesn't make a regular look free to cut
+				// (Germie Bernard, Nov 5: 90% of snaps, suggested only because his bye made that week a zero).
+				const playsIn = (id: string) => {
+					const t = lc.players.get(id)?.team;
+					const ks = new Map(kicks.map((k) => [k.week, k]));
+					return byWeek.map((_, i) => {
+						const k = ks.get(weekNums[i] ?? -1);
+						return !t || !k || k.byTeam.has(t);
+					});
+				};
 				const dropCandidate = needsDrop
 					? myActive
 							.filter((id) => !prefs.untouchables.has(id))
-							.map((id) => ({ id, loss: myBase - lineupAvg(myActive.filter((x) => x !== id)) }))
+							.map((id) => {
+								const plays = playsIn(id);
+								const idx = byWeek.map((_, i) => i).filter((i) => plays[i]);
+								const use = idx.length ? idx : byWeek.map((_, i) => i);
+								const loss = use.reduce((a, i) => a + optimalLineup(myActive, slots, byWeek[i]!).total - optimalLineup(myActive.filter((x) => x !== id), slots, byWeek[i]!).total, 0) / (use.length || 1);
+								return { id, loss, weeks: use.map((i) => weekNums[i]) };
+							})
 							.sort((a, b) => a.loss - b.loss)[0]
 					: undefined;
 				const teamName = (rid: number) => lc.team(rid).team_name ?? lc.team(rid).owner;
@@ -421,8 +447,13 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 					const headline = headlineOf(sid);
 					const confirmed = !!headline && confirmedStart(headline.title);
 					const inc = confirmed ? recentIncumbent(sid) : null;
-					const swap = confirmed ? applyConfirmedStarter(byWeek, weekNums, sid, p.pos, teamOf, inc?.pts) : null;
-					const weeks = swap?.weeks ?? byWeek;
+					const start = startOf(sid);
+					const keep = weekNums.map((w) => w >= start);
+					const swapAll = confirmed ? applyConfirmedStarter(byWeek, weekNums, sid, p.pos, teamOf, inc?.pts) : null;
+					// Only weeks he can still play for you (his week-11 game is over once a claim can't land before it).
+					const swap = swapAll ? { weeks: swapAll.weeks, swaps: swapAll.swaps.filter((x) => x.week >= start) } : null;
+					const weeksAll = swap?.weeks ?? byWeek;
+					const weeks = weeksAll.filter((_, i) => keep[i]);
 					const priced =
 						swap && swap.swaps.length
 							? {
@@ -434,18 +465,25 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 										`. Those weeks are valued with the roles swapped. An assumption: check the starter news before bidding.`,
 								}
 							: null;
-					const xUsage = xfpWindow(sid, from, latest);
+					const to = frame ? frame.latestFor(p.team) : latest;
+					const xUsage = xfpWindow(sid, Math.max(1, to - 2), to);
 					// Without usage (a new starter), comparable claims are matched on the projection other managers
 					// see (Sleeper's, this week), else the starter-level price: the market bids on what it's shown,
 					// not on our role swap (Beck: 12.1 vs a 13.3 swap price that landed among $0 claims).
-					const projNow = byWeek[0]?.get(sid)?.pts ?? null;
-					const x = xUsage ?? (projNow != null && projNow > 0 ? projNow : (priced?.pts ?? null));
+					// Sleeper's projection for the first week he can play for you (what other managers see).
+					const projWeek = weekNums.includes(start) ? start : fromWeek;
+					const projNow = byWeek[Math.max(0, weekNums.indexOf(projWeek))]?.get(sid)?.pts ?? null;
+					// A confirmed starter's usage is from his backup role (Richardson: 1.4 expected points), so it
+					// doesn't price the claim: match comps on Sleeper's projection once it has caught up to the
+					// starter's role, else on the as-starter projection.
+					const starterX = priced ? (projNow != null && projNow >= CAUGHT_UP * priced.pts ? projNow : priced.pts) : null;
+					const x = starterX ?? xUsage ?? (projNow != null && projNow > 0 ? projNow : null);
 					const s = x != null ? suggestBid(p.pos, x, history, myLeft) : null;
 					const c = ctx.get(sid);
 					return {
 						player: fmt(p),
-						league_status: owned.has(sid) ? lc.team(owned.get(sid)!).owner : waivers.get(sid)?.status === "on waivers" ? `on waivers until ${waivers.get(sid)!.clears_after} (claim)` : "free agent",
-						...(waivers.get(sid) ? { waiver: waivers.get(sid) } : {}),
+						league_status: statusLabel(owned.has(sid) ? lc.team(owned.get(sid)!).owner : undefined, waivers.get(sid)),
+						...(waivers.get(sid) ? { waiver: publicStatus(waivers.get(sid)) } : {}),
 						...(rankedBy.get(sid)?.proj_week != null ? { proj_week: rankedBy.get(sid)!.proj_week } : {}),
 						...(xUsage != null ? { xfp_recent: round(xUsage, 1) } : {}),
 						...(priced ? { priced_as_starter: { by_week: priced.by_week, basis: priced.basis } } : {}),
@@ -459,12 +497,13 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 						...(waivers.get(sid)?.status === "free agent" && !owned.has(sid)
 							? { bid: null, add_now: "Free agent: his game hasn't kicked off and he wasn't just dropped, so add him now for $0 before someone else does." }
 							: s
-								? { bid: { low: s.low, likely: s.likely, aggressive: s.aggressive }, basis: xUsage == null ? `No usage yet: matched to past ${p.pos} claims at ${projNow != null && projNow > 0 ? `Sleeper's week ${fromWeek} projection (${projNow}), what other managers see` : `his starter-level price (${priced?.pts})`}. ${s.basis}` : s.basis, ...(player ? { comps: s.comps } : {}), teams_that_can_outbid_likely: others.filter((b) => b > s.likely).length }
+								? { bid: { low: s.low, likely: s.likely, aggressive: s.aggressive }, basis: starterX != null ? `Confirmed starter: matched to past ${p.pos} claims at ${starterX === projNow ? `Sleeper's week ${projWeek} projection (${projNow}), which has caught up to the role` : `his as-starter projection (${priced!.pts}), not his backup-role usage${xUsage != null ? ` (${round(xUsage, 1)})` : ""}`}. ${s.basis}` : xUsage == null ? `No usage yet: matched to past ${p.pos} claims at Sleeper's week ${projWeek} projection (${projNow}), what other managers see. ${s.basis}` : s.basis, ...(player ? { comps: s.comps } : {}), teams_that_can_outbid_likely: others.filter((b) => b > s.likely).length }
 								: { bid: null, basis: x == null ? "no recent usage data (and no confirmed-starter headline to price from)" : `no ${p.pos} claims in this league yet` }),
 						...(() => {
 							const avgOver = (ids: string[], ms: typeof byWeek) => (ms.length ? ms.reduce((a, m) => a + optimalLineup(ids, slots, m).total, 0) / ms.length : 0);
 							const gain = round(avgOver([...myActive, sid], weeks) - avgOver(myActive, weeks), 1);
-							const yourMax = valueBid(gain, weeksCounted, dollarsPerPoint, myLeft, reserve);
+							const counted = weeksFrom(start);
+							const yourMax = valueBid(gain, counted, dollarsPerPoint, myLeft, reserve);
 							const share = (b: number) => (myLeft ? Math.round((b / myLeft) * 100) : 0);
 							const fa = waivers.get(sid)?.status === "free agent" && !owned.has(sid);
 							const m = fa ? null : s;
@@ -480,6 +519,8 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 							return {
 								value_to_you: {
 									lineup_gain_per_week: gain,
+									counts_from_week: start,
+									weeks_counted: counted,
 									your_max: yourMax,
 									your_max_pct_of_budget: share(yourMax),
 									...(m ? { market_likely_pct_of_budget: share(m.likely), market_aggressive_pct_of_budget: share(m.aggressive) } : {}),
@@ -505,10 +546,11 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 						reserve,
 						dollars_per_point: dollarsPerPoint,
 						weeks_counted: weeksCounted,
+						counts_from_week: claimWeek,
 						your_playoff_odds_pct: round(myOdds * 100, 1),
-						rule: "your_max = weekly gain to your best lineup x weeks counted (regular-season weeks left + playoff weeks x your playoff odds) x the league's going $/point, capped at remaining minus reserve. If the market goes higher, let it.",
+						rule: "your_max = weekly gain to your best lineup x weeks counted (regular-season weeks left + playoff weeks x your playoff odds, from the first week he'd be yours before his kickoff) x the league's going $/point, capped at remaining minus reserve. If the market goes higher, let it. weeks_counted here is for a claim placed now (processed at the next main run); each player's value_to_you has his own (a free agent added now can count this week).",
 					},
-					...(needsDrop ? { roster_full: true, suggested_drop: dropCandidate ? { player: fmt(lc.ref(dropCandidate.id)), lineup_loss_per_week: round(dropCandidate.loss, 1) } : null } : {}),
+					...(needsDrop ? { roster_full: true, suggested_drop: dropCandidate ? { player: fmt(lc.ref(dropCandidate.id)), lineup_loss_per_week: round(dropCandidate.loss, 1), over_weeks: dropCandidate.weeks.join(", "), note: "Averaged over the weeks his team plays (byes left out)." } : null } : {}),
 					...(prefs.untouchableNames.length ? { untouchables: prefs.untouchableNames } : {}),
 					weeks: `${from}-${latest}`,
 					claims_in_history: history.length,
@@ -516,7 +558,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 					note:
 						"Bids come from this league's winning bids for players at the same position with similar expected points per game (league scoring) in the 3 weeks before the claim. " +
 						"aggressive also clears the best losing bid seen on those comparables. waiver.status: 'on waivers' = a FAAB claim (waiver.reason: dropped within the clear window, and/or his team has kicked off this week: " +
-						"Sleeper holds every player from his game's kickoff until the next main run, so after kickoff he can't be added for $0); waiver.clears_after = when he becomes a free agent. 'free agent' = add now for $0.",
+						"Sleeper holds every player from his game's kickoff until the next main run, so after kickoff he can't be added for $0; a player on bye or with no team is held from the week's last kickoff); waiver.clears_after = when he becomes a free agent. 'free agent' = add now for $0.",
 				});
 			} catch (e) {
 				return fail(e);
@@ -627,17 +669,16 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 						const theirGain = round(theirAfter - theirBase, 1);
 						// They may accept a small weekly dip when the value is fair (or favors them long-term).
 						if (shopId && !give.includes(shopId)) return;
-						// Contenders won't take a weekly hit, bubble teams barely, rebuilders accept one for long-term value.
+						// Contenders won't take a weekly hit; bubble and rebuilding teams at most half a point. No
+						// dynasty-value exception for rebuilders: this league restarts next season, so future value
+						// doesn't pay a partner back for a weekly loss.
 						const look = outlook(r.roster_id);
-						const contending = look !== "rebuilding";
-						const floor = look === "contending" ? 0 : look === "bubble" ? -0.5 : -2;
+						const floor = look === "contending" ? 0 : -0.5;
 						if (myGain <= (shopId ? -0.5 : 0.5) || theirGain < floor) return;
 						const giveW = worth(give.map(asset));
 						const getW = worth(get.map(asset));
 						const fair = Math.max(giveW.score, getW.score) > 0 ? Math.abs(getW.score - giveW.score) / Math.max(giveW.score, getW.score) : 0;
 						if (fair > 0.2) return; // a deal the other side would reject on value
-						// A rebuilding partner taking a lineup dip should at least gain dynasty value.
-						if (dynasty && !contending && theirGain < 0 && getW.dyn > giveW.dyn) return;
 						deals.push({ partner: r, give, get, myGain, theirGain, fair, giveW, getW });
 					};
 					for (const g of myTradable) for (const t of theirTradable) tryDeal([g], [t]);
@@ -705,7 +746,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 						"proj_ppg_window = Sleeper's projection per game (league scoring) averaged over the weeks of projection_window he is projected to play; games_in_window says how many. " +
 						"It is not rest-of-season ppg (project_player) or actual ppg (get_player_usage). " +
 						"Lineup change = best projected starting lineup in each window week (byes and projected absences count as 0), averaged, after minus before. " +
-						"partner_outlook comes from playoff odds (>60% contending, 20-60% bubble, <20% rebuilding). Trades must help you, cost a contender nothing and a bubble team at most 0.5 a week (a rebuilder up to 2, if it gains dynasty value), and be within 20% on value (" +
+						"partner_outlook comes from playoff odds (>60% contending, 20-60% bubble, <20% rebuilding). Trades must help you, cost a contender nothing and a bubble or rebuilding team at most 0.5 a week (no dynasty-value exception: the league restarts next season), and be within 20% on value (" +
 						(dynasty && mode !== "win_now" ? "a blend of rest-of-season VOR and dynasty market value" : "rest-of-season VOR") +
 						"). Run evaluate_trade on any of these for the full picture.",
 				});

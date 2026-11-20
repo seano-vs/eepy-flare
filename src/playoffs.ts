@@ -193,18 +193,24 @@ const activeIds = (r: Roster) => {
 	return (r.players ?? []).filter((id) => !res.has(id));
 };
 
-/** Mean weekly points per roster: best projected lineup each week, blended 75/25 with actual PF/game. */
-export function teamMeans(lc: LeagueContext, season: LeagueSeason, overrides: Map<number, string[]> = new Map()): Map<number, number[]> {
+/**
+ * Mean weekly points per roster: best projected lineup each week, blended 75/25 with actual PF/game.
+ * `overrides` (swapped rosters, for a trade) apply from week `overridesFrom` on: a trade that clears
+ * after this week's games can't change this week's lineups.
+ */
+export function teamMeans(lc: LeagueContext, season: LeagueSeason, overrides: Map<number, string[]> = new Map(), overridesFrom = 0): Map<number, number[]> {
 	const slots = lc.league.roster_positions.filter((s) => s !== "BN");
 	const means = new Map<number, number[]>();
 	for (const r of lc.rosters) {
-		const ids = overrides.get(r.roster_id) ?? activeIds(r);
+		const base = activeIds(r);
+		const swapped = overrides.get(r.roster_id) ?? base;
 		const st = season.standings.get(r.roster_id)!;
 		const games = st.wins + st.losses + st.ties;
 		const form = games ? st.pf / games : null;
 		means.set(
 			r.roster_id,
-			season.pools.map((pool) => {
+			season.pools.map((pool, i) => {
+				const ids = (season.weeks[i] ?? 0) >= overridesFrom ? swapped : base;
 				const proj = optimalLineup(ids, slots, pool).total;
 				return form != null && proj > 0 ? 0.75 * proj + 0.25 * form : proj || form || 0;
 			}),
@@ -213,12 +219,12 @@ export function teamMeans(lc: LeagueContext, season: LeagueSeason, overrides: Ma
 	return means;
 }
 
-export function runOdds(lc: LeagueContext, season: LeagueSeason, overrides?: Map<number, string[]>, focus?: number): SimResult {
+export function runOdds(lc: LeagueContext, season: LeagueSeason, overrides?: Map<number, string[]>, focus?: number, overridesFrom?: number): SimResult {
 	const teams = Number(lc.league.settings.playoff_teams) || 6;
 	return simulate({
 		standings: season.standings,
 		schedule: season.schedule,
-		means: teamMeans(lc, season, overrides),
+		means: teamMeans(lc, season, overrides, overridesFrom),
 		playoffTeams: teams,
 		byes: playoffByes(teams),
 		focus,

@@ -2,6 +2,7 @@
 // and the queries the tools use.
 
 import { round } from "../scoring";
+import { mergeLive } from "./live";
 
 type Row = Record<string, unknown>;
 
@@ -106,6 +107,22 @@ export class NflData {
 			}
 			throw e;
 		}
+	}
+
+	/**
+	 * The latest stats week, per team. A week is in nflverse as soon as its Thursday game is, but a
+	 * team whose game hasn't been played (or whose stats aren't loaded yet) only has stats through
+	 * the week before: counting that week would show its players as "did not play" and shrink their
+	 * recent windows. See weekFrame().
+	 */
+	async weekFrame(): Promise<WeekFrame> {
+		const latest = await this.latestWeek();
+		if (!latest) return weekFrame(0, [], []);
+		const [games, withStats] = await Promise.all([
+			this.games(latest).catch(() => [] as Row[]),
+			this.all<{ team: string }>("SELECT DISTINCT team FROM nfl_player_week WHERE season = ? AND week = ?", this.season, latest).catch(() => []),
+		]);
+		return weekFrame(latest, games, withStats.map((r) => r.team));
 	}
 
 	/** Latest week with player stats this season (0 if none). */
@@ -277,8 +294,19 @@ export class NflData {
 		);
 	}
 
-	games(week: number): Promise<Row[]> {
-		return this.all("SELECT * FROM nfl_games WHERE season = ? AND week = ? ORDER BY gameday, gametime, game_id", this.season, week);
+	/**
+	 * A week's games, with live kickoff times and final scores from ESPN merged over nflverse's
+	 * (see live.ts). Rows carry `status`, `final`, and `nflverse_kickoff` where the time moved.
+	 */
+	async games(week: number): Promise<Row[]> {
+		const games = await this.all("SELECT * FROM nfl_games WHERE season = ? AND week = ? ORDER BY gameday, gametime, game_id", this.season, week);
+		const live = await this.db
+			.prepare("SELECT * FROM nfl_live_games WHERE season = ? AND week = ?")
+			.bind(String(this.season), week)
+			.all<Row>()
+			.then((r) => r.results ?? [])
+			.catch(() => [] as Row[]);
+		return mergeLive(games, live);
 	}
 
 	/**
@@ -410,4 +438,32 @@ function chunks<T>(xs: T[], size = 90): T[][] {
 export function sleeperTeam(abbr: unknown): string | null {
 	if (typeof abbr !== "string" || !abbr) return null;
 	return abbr === "LA" ? "LAR" : abbr;
+}
+
+export interface WeekFrame {
+	/** Latest week with any stats. */
+	latest: number;
+	/** Latest week with stats for this team (Sleeper abbreviation): `latest`, or the week before when its game isn't in yet. */
+	latestFor(team: string | null | undefined): number;
+	/** Why a team's `latest` week isn't counted yet, or null. */
+	pending(team: string | null | undefined): { week: number; status: "not played yet" | "in progress" | "final, stats not loaded yet"; kickoff?: string } | null;
+}
+
+/**
+ * Per-team latest week (pure; exported for tests). `games` are the latest week's games (merged
+ * with live status), `withStats` the nflverse teams with stats rows that week. A team on bye that
+ * week, or with no team, counts the week (it shows as a bye or a missed game, not a pending one).
+ */
+export function weekFrame(latest: number, games: Row[], withStats: string[]): WeekFrame {
+	const loaded = new Set(withStats.map((t) => sleeperTeam(t)));
+	const game = new Map<string, Row>();
+	for (const g of games) for (const t of [sleeperTeam(g.home_team), sleeperTeam(g.away_team)]) if (t) game.set(t, g);
+	const pending = (team: string | null | undefined) => {
+		if (!latest || !team || loaded.has(team)) return null;
+		const g = game.get(team);
+		if (!g) return null; // bye
+		const status = g.final ? ("final, stats not loaded yet" as const) : g.status === "in_progress" ? ("in progress" as const) : ("not played yet" as const);
+		return { week: latest, status, ...(g.gameday ? { kickoff: `${String(g.weekday ?? "").slice(0, 3)} ${g.gameday} ${g.gametime ?? ""} ET`.trim() } : {}) };
+	};
+	return { latest, latestFor: (team) => (pending(team) ? latest - 1 : latest), pending };
 }

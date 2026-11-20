@@ -45,11 +45,14 @@ export async function rankWaiverTargets(
 		m.set(Number(o.week), expectedPoints(o, scoring));
 		xfpBy.set(sid, m);
 	}
-	const from = Math.max(1, latest - (opts.weeks ?? 3) + 1);
+	// Each player's window ends at his team's latest played week (see NflData.weekFrame).
+	const frame = await nfl.weekFrame().catch(() => null);
 	const xfpRecent = (sid: string) => {
 		const m = xfpBy.get(sid);
 		if (!m) return null;
-		const xs = [...m.entries()].filter(([w]) => w >= from).map(([, v]) => v);
+		const to = frame ? frame.latestFor(lc.players.get(sid)?.team) : latest;
+		const from = Math.max(1, to - (opts.weeks ?? 3) + 1);
+		const xs = [...m.entries()].filter(([w]) => w >= from && w <= to).map(([, v]) => v);
 		return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
 	};
 	const projBy = new Map(pool.map((e) => [e.id, e.pts]));

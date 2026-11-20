@@ -268,3 +268,26 @@ describe("confirmedStart (real 2026 headlines)", () => {
 		expect(no.filter((t) => confirmedStart(t))).toEqual([]);
 	});
 });
+
+describe("negated start headlines (Mendoza, Nov 6 2026)", () => {
+	it("doesn't read 'no pressure to start' as a start", async () => {
+		const { confirmedStart, roleSignal, negatedStart } = await import("../src/news");
+		const negated = [
+			"Raiders feeling no pressure to start Fernando Mendoza",
+			"Fernando Mendoza not expected to start Sunday",
+			"Raiders have no plans to start Mendoza this season",
+			"Mendoza won't start in Week 10",
+			"Coach unlikely to name rookie the starter",
+		];
+		expect(negated.filter((t) => !negatedStart(t))).toEqual([]);
+		expect(negated.filter((t) => roleSignal(t)?.kind === "positive")).toEqual([]);
+		expect(negated.filter((t) => confirmedStart(t))).toEqual([]);
+	});
+	it("still reads plain starts (and the Richardson headline)", async () => {
+		const { confirmedStart, roleSignal, negatedStart } = await import("../src/news");
+		const starts = ["Carson Beck set to start Week 10", "Anthony Richardson named Colts starter", "Joe Fagnano - Still in line to start Thursday", "Gardner Minshew - Taking over as starting quarterback"];
+		expect(starts.filter((t) => negatedStart(t))).toEqual([]);
+		expect(starts.filter((t) => roleSignal(t)?.kind !== "positive")).toEqual([]);
+		expect(confirmedStart("Anthony Richardson named Colts starter")).toBe(true);
+	});
+});

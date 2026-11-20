@@ -14,7 +14,7 @@ import { adpFetchedAt, dynastyAdp, isDynasty } from "./dynasty";
 import { poolFetchedAt, weekPool } from "./scoring";
 import { READ_ONLY, fail, fmt, ok } from "./result";
 import { round } from "./scoring";
-import { waiverStatuses, type WaiverStatus } from "./waivers";
+import { resolveAvailable } from "./waivers";
 import { injuryOutlooks, playerHistory } from "./injuries/outlook";
 
 type Row = Record<string, unknown>;
@@ -58,9 +58,8 @@ export function registerNflTools(server: McpServer, env: Env): void {
 		async ({ players, weeks }) => {
 			try {
 				const { lc, nfl } = await load();
-				const latest = await nfl.latestWeek();
-				if (!latest) return ok({ note: "No nflverse stats for this season yet." });
-				const from = Math.max(1, latest - (weeks ?? 4) + 1);
+				const frame = await nfl.weekFrame();
+				if (!frame.latest) return ok({ note: "No nflverse stats for this season yet." });
 				const resolved = players.map((q) => lc.players.resolve(q));
 				const ids = await nfl.ids(resolved.map((p) => p.id));
 				const owned = lc.ownership();
@@ -72,9 +71,15 @@ export function registerNflTools(server: McpServer, env: Env): void {
 					: [];
 				const byes = await nfl.teamByes().catch(() => new Map<string, Set<number>>());
 				const out = [];
+				const spans: string[] = [];
 				for (const p of resolved) {
+					// Each player's window ends at his team's latest played week (Thursday's game doesn't make Sunday's teams "did not play").
+					const latest = frame.latestFor(p.team);
+					const from = Math.max(1, latest - (weeks ?? 4) + 1);
+					const pend = frame.pending(p.team);
+					spans.push(`${from}-${latest}`);
 					const id = ids.get(p.id);
-					const base = { player: fmt(p), league_status: ownerOf(lc, owned, p.id) };
+					const base = { player: fmt(p), league_status: ownerOf(lc, owned, p.id), weeks_covered: `${from}-${latest}` };
 					if (!id?.gsis_id) {
 						out.push({ ...base, note: "No nflverse id mapping for this player." });
 						continue;
@@ -141,9 +146,10 @@ export function registerNflTools(server: McpServer, env: Env): void {
 					const gapsRows = Array.from({ length: latest - from + 1 }, (_, i) => from + i)
 						.filter((w) => !played.has(w))
 						.map((w) => (teamByes.has(w) ? { week: w, bye: true } : { week: w, did_not_play: true }));
+					const pendRow = pend ? [{ week: pend.week, [pend.status === "final, stats not loaded yet" ? "stats_pending" : "not_played_yet"]: true, ...(pend.kickoff ? { kickoff: pend.kickoff } : {}) }] : [];
 					out.push({
 						...base,
-						weeks: [...rows, ...gapsRows].sort((a, b) => a.week - b.week),
+						weeks: [...rows, ...gapsRows, ...pendRow].sort((a, b) => a.week - b.week),
 						per_game: {
 							games: rows.length,
 							...(snaps.length ? { snap_pct: per("snap_pct") } : {}),
@@ -160,13 +166,14 @@ export function registerNflTools(server: McpServer, env: Env): void {
 				const gaps = unmappedRules(scoring);
 				return ok({
 					as_of: await asOf(lc, ["usage", "injury_report", "lines"], { teams: resolved.map((p) => p.team) }),
-					weeks: `${from}-${latest}`,
-					players: out,
+					weeks: [...new Set(spans)].join(", ") || `${frame.latest}`,
+					players: await resolveAvailable(lc, out as Row[], (_r, i) => resolved[i]?.id),
 					note:
 						"pts = this league's scoring applied to nflverse box scores. xfp = expected points for the same usage (ffopportunity model), re-scored for this league; diff = pts - xfp (negative = unlucky). " +
 						"Red zone from play-by-play: rz_tgt/rz_car inside the 20 (with share of team), ez_tgt = targets at or past the goal line, gl_car = carries inside the 5, deep_tgt = 20+ air yards. " +
 						"next_gen = NFL Next Gen Stats averages over the weeks the player qualified. " +
-						"no_touches = he played offensive snaps but had no target or carry (nflverse omits those weeks; they count as zeros here)." +
+						"no_touches = he played offensive snaps but had no target or carry (nflverse omits those weeks; they count as zeros here). " +
+						"not_played_yet = his team's game that week hasn't been played (stats_pending: final, box score not in nflverse yet); each player's weeks_covered ends at his team's last played week." +
 						(gaps.length ? ` Not reproduced: ${gaps.join(", ")}.` : ""),
 				});
 			} catch (e) {
@@ -334,13 +341,7 @@ export function registerNflTools(server: McpServer, env: Env): void {
 				}
 				// "available" isn't actionable: say whether each one is a free agent now or a claim.
 				const sids = key === "waiver" ? rankedIds : rows.slice(0, n).map((r) => r.sid);
-				const holds = await waiverStatuses(lc, sids.filter((x): x is string => !!x && !owned.has(x))).catch(() => new Map<string, WaiverStatus>());
-				out = out.map((o, i) => {
-					const sid = sids[i];
-					if (!sid || o.league_status !== "available") return o;
-					const h = holds.get(sid);
-					return { ...o, league_status: h?.status === "on waivers" ? `on waivers until ${h.clears_after} (claim)` : "free agent" };
-				});
+				out = await resolveAvailable(lc, out, (_o, i) => sids[i]);
 				return ok({
 					as_of: await asOf(lc, ["stats", "projections", "news"]),
 					weeks: `${from}-${latest}`,
@@ -476,7 +477,7 @@ export function registerNflTools(server: McpServer, env: Env): void {
 					"game_status is the final designation (empty until the team's last report of the week). " +
 					(reportRows.some((r) => r.week !== w) ? `report_week marks teams that haven't posted their week ${w} report yet.` : "");
 				if (nflTeam) {
-					return ok({ as_of: await asOf(lc, ["injury_report"], { teams: [nflTeam] }), week: w, team: nflTeam, report: reportRows.map(fmtRow), note });
+					return ok({ as_of: await asOf(lc, ["injury_report"], { teams: [nflTeam] }), week: w, team: nflTeam, report: await resolveAvailable(lc, reportRows.map(fmtRow) as Row[], (_r, i) => maps.byGsis.get(String(reportRows[i]!.gsis_id))), note });
 				}
 				const roster = lc.findRoster(q);
 				const mine = new Set(roster.players ?? []);
@@ -570,6 +571,8 @@ export function registerNflTools(server: McpServer, env: Env): void {
 						return {
 							game: `${away} @ ${home}`,
 							kickoff: [g.weekday, g.gameday, g.gametime ? `${g.gametime} ET` : null].filter(Boolean).join(" "),
+							...(g.nflverse_kickoff ? { kickoff_moved: `Live time from ESPN; nflverse's schedule still says ${g.nflverse_kickoff} (flex change not mirrored yet).` } : {}),
+							...(g.status && g.status !== "scheduled" && !played ? { status: g.status } : {}),
 							...(spread != null ? { line: spread === 0 ? "PK" : spread > 0 ? `${home} -${spread}` : `${away} -${-spread}` } : {}),
 							...(total != null ? { total } : {}),
 							...(spread != null && total != null

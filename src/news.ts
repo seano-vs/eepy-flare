@@ -94,12 +94,25 @@ const NEGATIVE: [RegExp, string][] = [
 	[/\b(ruled out|won'?t play|will not play|inactive)\b/i, "ruled out"],
 ];
 const POSITIVE: [RegExp, string][] = [
-	[/\b(named (the )?(starter|starting)|will start|to start|set to start|in line to start|expected to start|could start|takes over|promoted|first[- ]team|lead (back|role)|starting role)\b/i, "in line to start"],
+	[/\b(named (the )?(\w+ )?(starter|starting)|will start|to start|set to start|in line to start|expected to start|could start|tak(es|ing) over|promoted|first[- ]team|lead (back|role)|starting role)\b/i, "in line to start"],
 ];
+
+/**
+ * A start phrase that's negated: "no pressure to start", "not expected to start", "won't start",
+ * "no plans to start" (Nov 6 2026: "Raiders feeling no pressure to start Fernando Mendoza" read as
+ * "in line to start"). A negator within a few words before "start"/"starter"/"take over" cancels it.
+ */
+const NEGATED_START = /\b(no|not|never|won'?t|isn'?t|aren'?t|wasn'?t|doesn'?t|don'?t|unlikely|without|no plans|no rush|no pressure|no intention|hesitant|reluctant|resist(s|ing)?|against)\b(\W+\w+){0,4}?\W+(to )?(start(s|ing|er)?|take over|named)\b/i;
+
+/** True when the headline's start/role wording is negated (pure; exported for tests). */
+export function negatedStart(title: string): boolean {
+	return NEGATED_START.test(title);
+}
 
 /** Classify a headline as role news (pure; exported for tests). Negative checks win when both match. */
 export function roleSignal(title: string): RoleSignal | null {
 	for (const [re, reason] of NEGATIVE) if (re.test(title)) return { kind: "negative", reason };
+	if (negatedStart(title)) return null;
 	for (const [re, reason] of POSITIVE) if (re.test(title)) return { kind: "positive", reason };
 	return null;
 }
@@ -209,5 +222,5 @@ const SPECULATIVE = /\b(could|may|might|possible|possibly|potential|competing|in
 
 /** True when a headline reports that the player will start (pricing uses it). Pure; exported for tests. */
 export function confirmedStart(title: string): boolean {
-	return CONFIRMED_START.test(title) && !SPECULATIVE.test(title);
+	return CONFIRMED_START.test(title) && !SPECULATIVE.test(title) && !negatedStart(title);
 }

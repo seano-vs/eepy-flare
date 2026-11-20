@@ -171,8 +171,11 @@ export async function playerContext(
 		const nfl = NflData.from(lc.env, lc.season);
 		const ids = await nfl.ids(sleeperIds);
 		if (!ids.size) return out;
-		const latest = await nfl.latestWeek();
-		const from = Math.max(1, latest - (opts.weeks ?? 3) + 1);
+		const frame = await nfl.weekFrame();
+		const latest = frame.latest;
+		const span = opts.weeks ?? 3;
+		// One week wider than the window: a team whose latest game isn't in yet uses the week before.
+		const from = Math.max(1, latest - span);
 		const gsis = [...ids.values()].map((x) => x.gsis_id).filter((x): x is string => !!x);
 		const pfr = [...ids.values()].map((x) => x.pfr_id).filter((x): x is string => !!x);
 		const fp = [...ids.values()].map((x) => x.fantasypros_id).filter((x): x is string => !!x);
@@ -211,12 +214,15 @@ export async function playerContext(
 			// Include weeks on the field with no touches (no nflverse stats row) as zero games.
 			const stAll = id.gsis_id ? fillPlayedWeeks(statsBy.get(id.gsis_id) ?? [], snAll, id.gsis_id, nfl.season) : [];
 			const oAll = id.gsis_id ? (oppBy.get(id.gsis_id) ?? []) : [];
-			const inWindow = (r: Row) => Number(r.week) >= from;
-			const before = (r: Row) => Number(r.week) < from;
-			const p = id.gsis_id ? (pbpBy.get(id.gsis_id) ?? []) : [];
+			// His window ends at his team's latest played week (a Thursday game doesn't cut Sunday teams' windows short).
+			const to = frame.latestFor(lc.players.get(sid)?.team);
+			const pf = Math.max(1, to - span + 1);
+			const inWindow = (r: Row) => Number(r.week) >= pf && Number(r.week) <= to;
+			const before = (r: Row) => Number(r.week) < pf;
+			const p = (id.gsis_id ? (pbpBy.get(id.gsis_id) ?? []) : []).filter(inWindow);
 			const recentUsage = usageOver(stAll.filter(inWindow), snAll.filter(inWindow), oAll.filter(inWindow), p, pos, scoring);
 			if (recentUsage) {
-				ctx.recent = { weeks: `${from}-${latest}`, ...recentUsage };
+				ctx.recent = { weeks: `${pf}-${to}`, ...recentUsage };
 				// Baseline without injury-shortened games (e.g. a Week 1 exit), so a full game later isn't "snaps up".
 				const short = shortenedWeeks(snAll.filter(before));
 				const base = (r: Row) => before(r) && !short.has(Number(r.week));

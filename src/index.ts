@@ -2,6 +2,7 @@ import { localhostAllowedHostnames, localhostAllowedOrigins } from "@modelcontex
 import { createMcpHandler } from "agents/mcp/server";
 import { authMode, oauthProviderFor } from "./auth";
 import { syncAll } from "./nflverse/sync";
+import { syncLiveGames } from "./nflverse/live";
 import { refreshPlayers } from "./players";
 import { LeagueContext } from "./league";
 import { saveSnapshot } from "./changes";
@@ -93,6 +94,16 @@ async function syncNflverse(env: Env): Promise<void> {
 	for (const r of results) {
 		if (r.status === "error") console.error(`nflverse ${r.dataset}: ${r.error}`);
 		else if (r.status === "updated") console.log(`nflverse ${r.dataset}: ${r.rows} rows, ${r.chunks_changed} chunks rewritten (${r.rows_written} rows)`);
+	}
+	// Live kickoff times (NFL flex changes) and finals from ESPN, last week through 3 weeks out.
+	const week = Number(state.week ?? 0);
+	if (week >= 1) {
+		const live = await syncLiveGames(env.NFL_DB, String(state.league_season ?? state.season), [week - 1, week, week + 1, week + 2, week + 3]).catch((e: unknown) => {
+			console.error("live games sync failed", e);
+			return null;
+		});
+		if (live?.failed.length) console.warn(`live games: weeks ${live.failed.join(", ")} failed`);
+		for (const m of live?.moved ?? []) console.log(`kickoff moved vs nflverse: ${m}`);
 	}
 	if (results.some((r) => r.status === "error")) throw new Error("nflverse sync had errors");
 }
