@@ -210,6 +210,38 @@ export class PlayerDb {
 		return hits[0]!;
 	}
 
+	private espn: Map<string, string> | null = null;
+	/**
+	 * The Sleeper id for an ESPN athlete: by ESPN id when the cache has it (1.13+), else by exact
+	 * name with team and position. Undefined when nothing matches confidently.
+	 */
+	fromEspn(espnId: string, name: string, team: string | null, pos: string | null): string | undefined {
+		if (!this.espn) {
+			this.espn = new Map();
+			for (const [id, t] of Object.entries(this.byId)) if (t[13]) this.espn.set(String(t[13]), id);
+		}
+		const hit = this.espn.get(espnId);
+		if (hit) return hit;
+		const key = normalizeName(name);
+		const cands = this.getIndex().filter((x) => x.key === key).map((x) => x.id);
+		const fit = cands.filter((id) => {
+			const t = this.byId[id]!;
+			return (!pos || t[1] === pos) && (!team || t[2] === team);
+		});
+		if (fit.length === 1) return fit[0];
+		// A team change ESPN or Sleeper hasn't caught up with: accept a unique name+position match.
+		const byPos = cands.filter((id) => !pos || this.byId[id]![1] === pos);
+		return byPos.length === 1 ? byPos[0] : undefined;
+	}
+
+	/** Players on an NFL team at a position, by depth chart order (unordered last). */
+	depthChart(team: string, pos: string): Player[] {
+		return Object.keys(this.byId)
+			.map((id) => this.get(id)!)
+			.filter((p) => p.team === team && p.pos === pos && p.active !== false)
+			.sort((a, b) => depthOrder(a) - depthOrder(b) || (a.rank ?? 1e7) - (b.rank ?? 1e7));
+	}
+
 	private teams: Set<string> | null = null;
 	private isTeam(abbr: string): boolean {
 		if (!this.teams) {
@@ -227,3 +259,8 @@ export interface PlayerRef {
 	team: string | null;
 	injury?: string;
 }
+
+const depthOrder = (p: Player) => {
+	const m = p.depth?.match(/(\d+)$/);
+	return m ? Number(m[1]) : 99;
+};

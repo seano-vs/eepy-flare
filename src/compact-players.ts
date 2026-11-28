@@ -8,8 +8,8 @@ const KEEP = new Set<string>(FANTASY_POSITIONS);
 
 /**
  * [name, position, team, injury_status, age, years_exp, search_rank, status,
- *  depth_chart_position, depth_chart_order, injury_start_date, injury_body_part, active (1/0)]
- * The last five were added in 1.5; blobs written before then simply lack them.
+ *  depth_chart_position, depth_chart_order, injury_start_date, injury_body_part, active (1/0), espn_id]
+ * Five were added in 1.5 and espn_id in 1.13; blobs written before then simply lack them.
  */
 export type PlayerTuple = [
 	string,
@@ -25,6 +25,7 @@ export type PlayerTuple = [
 	(string | null)?,
 	(string | null)?,
 	(0 | 1 | null)?,
+	(string | null)?,
 ];
 
 export interface PlayersBlob {
@@ -52,6 +53,7 @@ export interface RawPlayer {
 	injury_start_date?: string | null;
 	injury_body_part?: string | null;
 	active?: boolean | null;
+	espn_id?: string | number | null;
 }
 
 /** Reduce the raw Sleeper dump to the compact blob we store. Pure; exported for tests. */
@@ -82,6 +84,7 @@ export function compactPlayers(raw: Record<string, RawPlayer>, now = new Date())
 			p.injury_start_date ?? null,
 			p.injury_body_part ?? null,
 			p.active == null ? null : p.active ? 1 : 0,
+			p.espn_id != null && String(p.espn_id) !== "" ? String(p.espn_id) : null,
 		];
 	}
 	return { v: 1, updated: now.toISOString(), count: Object.keys(players).length, players };

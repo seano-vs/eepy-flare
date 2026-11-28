@@ -49,6 +49,7 @@ const calls = [
 	["get_changes", { since: "24h" }],
 	["get_injury_history", { players: ["Justin Jefferson", "Sam Darnold"] }],
 	["get_transactions", { since: "3d" }],
+	["get_status_changes", { since: "3d", sidelined_only: true }],
 	["evaluate_trade", { give: ["Josh Allen"], get_picks: [{ season: String(new Date().getFullYear() + 1), round: 1 }] }],
 ];
 

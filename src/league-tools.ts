@@ -11,7 +11,8 @@ import { READ_ONLY, fail, fmt, ok } from "./result";
 import { optimalLineup, round } from "./scoring";
 import { sleeper, type Transaction } from "./sleeper";
 import { diffSnapshots, findSnapshot, parseSince, takeSnapshot } from "./changes";
-import { eastern, waiverStatuses, type WaiverStatus } from "./waivers";
+import { eastern, leagueStatuses, waiverStatuses, type WaiverStatus } from "./waivers";
+import { SIDELINED, currentStatuses, feedCheckedAt, readChanges } from "./status-feed";
 
 export function registerLeagueTools(server: McpServer, env: Env): void {
 	// ------------------------------------------------------------ playoff odds
@@ -297,6 +298,8 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 					Promise.all((lc.myRoster().players ?? []).map(async (id) => [id, await playerNews(id, { limit: 3, maxAgeHours: Math.ceil((Date.now() - sinceMs) / 3_600_000) })] as const)),
 				]);
 				const playerChanges = before ? diffSnapshots(before, now, ids) : [];
+				const inScope = new Set(ids);
+				const espnMoves = env.NFL_DB ? (await readChanges(env.NFL_DB, new Date(sinceMs).toISOString()).catch(() => [])).filter((c) => c.sleeper_id && inScope.has(String(c.sleeper_id))) : [];
 				const moves = txs
 					.filter((t) => t.status === "complete" && (t.status_updated ?? t.created) >= sinceMs)
 					.sort((a, b) => (a.status_updated ?? a.created) - (b.status_updated ?? b.created))
@@ -316,8 +319,96 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 					headlines: news
 						.filter(([, n]) => n.length)
 						.map(([id, n]) => ({ player: fmt(lc.ref(id)), news: n.map((x) => newsLine(x)) })),
+					...(espnMoves.length
+						? { espn_status_changes: espnMoves.map((c) => ({ player: fmt(lc.ref(String(c.sleeper_id))), change: `${c.from_status} -> ${c.to_status}`, at: eastern(Date.parse(String(c.at))), ...(c.comment ? { news: c.comment } : {}) })) }
+						: {}),
 					transactions: moves,
-					note: "Injury tags come from the daily players cache, so tag changes show up once a day; game status and practice come from nflverse's report mirror.",
+					note: "Injury tags come from the daily players cache, so tag changes show up once a day; game status and practice come from nflverse's report mirror; espn_status_changes come from ESPN's injury feed, checked hourly. For status changes on players nobody rosters, use get_status_changes.",
+				});
+			} catch (e) {
+				return fail(e);
+			}
+		},
+	);
+
+	// ------------------------------------------------------------ league-wide status changes
+	server.registerTool(
+		"get_status_changes",
+		{
+			title: "Player status changes (all NFL)",
+			description:
+				"Every NFL player whose injury status changed since a time (Out, Doubtful, Questionable, Injured Reserve, designated to return, Suspension, back to Active, off the list), league-wide, " +
+				"from ESPN's injury feed checked hourly. Each change has when it happened, ESPN's blurb, body part and estimated return date, and who has him in this league (owner, free agent, or on waivers until ...). " +
+				"When a depth-chart starter is sidelined, `next_up` lists his team's next players at the position with their league status: the waiver angle. Fantasy positions only.",
+			inputSchema: z.object({
+				since: z.string().optional().describe("'24h' (default), '3d', '90m', or an ISO time. Changes are kept 60 days."),
+				scope: z.enum(["all", "rostered", "free_agents", "mine"]).optional().describe("Whose changes: all (default), players on a roster in this league, players nobody rosters, or your roster."),
+				position: z.enum(["QB", "RB", "WR", "TE", "K"]).optional(),
+				team: z.string().optional().describe("NFL team, e.g. 'SF'."),
+				sidelined_only: z.boolean().optional().describe("Only changes to Out, Doubtful, IR or suspended."),
+				limit: z.number().int().min(1).max(200).optional().describe("Default 60."),
+			}),
+			annotations: READ_ONLY,
+		},
+		async ({ since, scope, position, team, sidelined_only, limit }) => {
+			try {
+				const lc = await LeagueContext.load(env);
+				if (!env.NFL_DB) return fail("The NFL data store (D1 binding NFL_DB) is not configured.");
+				const sinceMs = parseSince(since);
+				const owned = lc.ownership();
+				const mine = new Set(lc.myRoster().players ?? []);
+				const t = team?.trim().toUpperCase();
+				const all = await readChanges(env.NFL_DB, new Date(sinceMs).toISOString());
+				const rows = all
+					.filter((c) => !position || c.pos === position)
+					.filter((c) => !t || c.team === t)
+					.filter((c) => !sidelined_only || SIDELINED.test(String(c.to_status)))
+					.filter((c) => {
+						const sid = c.sleeper_id ? String(c.sleeper_id) : null;
+						if (!scope || scope === "all") return true;
+						if (!sid) return scope === "free_agents";
+						return scope === "mine" ? mine.has(sid) : scope === "rostered" ? owned.has(sid) : !owned.has(sid);
+					})
+					.slice(0, limit ?? 60);
+				// Backups of sidelined starters, by Sleeper's depth chart, skipping ones who are hurt themselves.
+				const behindBy = new Map<number, string[]>();
+				rows.forEach((c, i) => {
+					const sid = c.sleeper_id ? String(c.sleeper_id) : null;
+					const p = sid ? lc.players.get(sid) : undefined;
+					if (!p?.team || !SIDELINED.test(String(c.to_status)) || !/[A-Z]1$/.test(p.depth ?? "")) return;
+					const behind = lc.players.depthChart(p.team, p.pos).filter((x) => x.id !== sid).slice(0, 5);
+					if (behind.length) behindBy.set(i, behind.map((x) => x.id));
+				});
+				const espnNow = await currentStatuses(env.NFL_DB, [...new Set([...behindBy.values()].flat())]);
+				const hurt = (id: string) => SIDELINED.test(espnNow.get(id) ?? "") || /^(IR|Out|PUP|Sus|NA|DNR|COV)/i.test(lc.players.get(id)?.injury ?? "");
+				const nextUp = new Map([...behindBy].map(([i, ids]) => [i, ids.filter((id) => !hurt(id)).slice(0, 2)] as const).filter(([, ids]) => ids.length));
+				const ids = [...new Set([...rows.map((c) => (c.sleeper_id ? String(c.sleeper_id) : "")).filter(Boolean), ...[...nextUp.values()].flat()])];
+				const [status, checked] = await Promise.all([leagueStatuses(lc, ids), feedCheckedAt(env.NFL_DB)]);
+				const changes = rows.map((c, i) => {
+					const sid = c.sleeper_id ? String(c.sleeper_id) : null;
+					return {
+						player: sid ? fmt(lc.ref(sid)) : `${c.name} ${c.pos} ${c.team ?? "FA"}`,
+						change: `${c.from_status} -> ${c.to_status}`,
+						at: eastern(Date.parse(String(c.at))),
+						...(c.body ? { injury: [c.side, c.body].filter(Boolean).join(" ") } : {}),
+						...(c.return_date ? { est_return: c.return_date } : {}),
+						...(c.comment ? { news: c.comment } : {}),
+						league_status: sid ? (status.get(sid) ?? "unknown") : "not matched to a Sleeper player",
+						...(sid && mine.has(sid) ? { yours: true } : {}),
+						...(nextUp.has(i)
+							? { next_up: nextUp.get(i)!.map((id) => `${fmt(lc.ref(id))} (${lc.players.get(id)?.depth ?? "not on depth chart"}${espnNow.has(id) && espnNow.get(id) !== "Active" ? `, ESPN: ${espnNow.get(id)}` : ""}): ${status.get(id) ?? "?"}`) }
+							: {}),
+					};
+				});
+				return ok({
+					as_of: { now: eastern(Date.now()), status_feed: checked ? `ESPN injury feed, checked ${eastern(Date.parse(checked))}` : "not synced yet (the hourly job fills it; the first run records a baseline)" },
+					since: eastern(sinceMs),
+					count: changes.length,
+					...(all.length > rows.length && !limit ? { matched_before_filters: all.length } : {}),
+					changes,
+					note:
+						"From ESPN's public injury feed (all NFL teams), compared hourly, so 'at' is ESPN's update time or the hour it was first seen. 'Off injury list' = ESPN dropped him from its list (usually healthy). " +
+						"est_return is ESPN's estimate. Official game status comes from the team's report (get_injury_report); confirm with news before acting.",
 				});
 			} catch (e) {
 				return fail(e);

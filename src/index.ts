@@ -7,6 +7,7 @@ import { refreshPlayers } from "./players";
 import { LeagueContext } from "./league";
 import { saveSnapshot } from "./changes";
 import { recordReports } from "./asof";
+import { syncStatuses } from "./status-feed";
 import { syncInjuryHistory } from "./injuries/sync";
 import { sleeper } from "./sleeper";
 import { SERVER_NAME, SERVER_VERSION, createServer } from "./tools";
@@ -71,7 +72,19 @@ export default {
 					(e: unknown) => e,
 				);
 				await LeagueContext.load(env)
-					.then((lc) => Promise.all([saveSnapshot(lc), recordReports(lc)]))
+					.then((lc) =>
+						Promise.all([
+							saveSnapshot(lc),
+							recordReports(lc),
+							// League-wide status changes from ESPN's injury feed (get_status_changes).
+							env.NFL_DB
+								? syncStatuses(env.NFL_DB, lc.players).then(
+										(r) => console.log(`status feed: ${r.entries} entries, ${r.changes} changes${r.baseline ? " (baseline)" : ""}`),
+										(e) => console.error("status feed failed", e),
+									)
+								: null,
+						]),
+					)
 					.catch((e) => console.error("snapshot failed", e));
 				if (sync) throw sync;
 			})(),

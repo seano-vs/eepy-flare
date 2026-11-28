@@ -42,6 +42,7 @@ The server says so to every client and points at the assumptions worth checking.
 | `get_player_news` | Recent headlines for players (or your whole roster) from the feed the Sleeper app shows |
 | `get_manager_profiles` | How each manager operates: trades and partners, adds by position (claims vs free agents), FAAB spent, top/median winning bid, losing bids, last move |
 | `get_changes` | What changed since a time (`24h`, `3d`, ISO): headlines, tag / game status / practice changes and projection moves over 2 points (hourly snapshots), and transactions |
+| `get_status_changes` | Every NFL player whose injury status changed since a time (ESPN's injury feed, hourly), with who has him in this league and the healthy backups behind a sidelined starter |
 
 The nflverse-backed tools use [nflverse](#nflverse-data-d1) data, the same files the
 [nflreadpy](https://pypi.org/project/nflreadpy/) and nflreadr packages download.
@@ -405,6 +406,19 @@ Since 1.6:
     from +5.4 points of playoff odds (counting week 11) to +2.7.
   - *find_trades.* No more dynasty-value exception letting a rebuilding partner lose up to 2 points
     a week. The league restarts next season, so rebuilders get the same 0.5 cap as bubble teams.
+- **League-wide status changes (1.13).** `get_status_changes` lists every NFL player (fantasy
+  positions) whose status moved since a time: Questionable, Doubtful, Out, Injured Reserve, designated
+  to return, suspended, back to Active, or off the list. The source is ESPN's public injury feed
+  (all 32 teams, timestamped, with estimated return dates and blurbs), checked hourly. Each change says
+  who has the player here (owner, free agent, or on waivers until ...). When a depth-chart starter is
+  sidelined, `next_up` lists the next one or two healthy players at his position with their league
+  status. That's the waiver angle `get_changes` couldn't show, since it only diffs rostered players.
+  Filters: `scope` (all / rostered / free_agents / mine), `position`, `team`, `sidelined_only`.
+  `get_changes` also adds `espn_status_changes` for players in its scope, which is fresher than
+  Sleeper's daily tag. ESPN athletes match Sleeper players by ESPN id (now kept in the players cache)
+  or by exact name, team and position. On the Nov 28 feed all 75 injured fantasy players matched.
+  The first hourly run records a baseline, and changes are kept 60 days. The feed is undocumented, so
+  a failed or empty fetch changes nothing and logs an error.
 - **Checking the multipliers.** `node scripts/verify-format.mjs --through 9 --band 8` recomputes
   them with no shared code, from Sleeper's weekly stats and from nflverse's raw CSV, prints how
   they move with the starter count, and exits 1 on `--expect QB=1.248` mismatches.
