@@ -2,7 +2,8 @@
 // trimmed to the fields eepy reads.
 import { describe, expect, it } from "vitest";
 import feed from "./fixtures/espn-injuries-2026-11-28.json";
-import { OFF_LIST, SIDELINED, diffStatuses, parseInjuryFeed, type StatusEntry } from "../src/status-feed";
+import { OFF_LIST, OFF_LIST_AFTER, SIDELINED, diffStatuses, missingFromFeed, parseInjuryFeed, type StatusEntry } from "../src/status-feed";
+import { offListCheck } from "../src/league-tools";
 import { PlayerDb } from "../src/players";
 import { compactPlayers } from "../src/compact-players";
 
@@ -92,13 +93,18 @@ describe("diffStatuses", () => {
 		const d = diffStatuses(prev, [e("1", "Questionable"), e("2", "Out"), e("4", "Injured Reserve"), e("5", "Doubtful"), e("6", "Active")], NOW, LAST);
 		expect(d.map((x) => `${x.espn_id}:${x.from}->${x.to}`)).toEqual([`5:${OFF_LIST}->Doubtful`]);
 	});
-	it("players dropped from the feed come off the list (an Active one silently)", () => {
-		const d = diffStatuses(prev, [e("1", "Questionable"), e("4", "Injured Reserve")], NOW, LAST);
+	it(`a player missing from one check isn't reported; missing ${OFF_LIST_AFTER} in a row is (an Active one never)`, () => {
+		// Terrance Ferguson, Nov 28 2026: season-ending IR, absent from one check.
+		expect(diffStatuses(prev, [e("1", "Questionable"), e("4", "Injured Reserve")], NOW, LAST)).toEqual([]);
+		expect(missingFromFeed(prev, [e("1", "Questionable"), e("4", "Injured Reserve")]).map((x) => x.espn_id)).toEqual(["2"]);
+		const missedOnce = new Map([...prev].map(([k, v]) => [k, k === "2" ? { ...v, missing: 1 } : v]));
+		const d = diffStatuses(missedOnce, [e("1", "Questionable"), e("4", "Injured Reserve")], NOW, LAST);
 		expect(d.map((x) => `${x.espn_id}:${x.from}->${x.to}`)).toEqual([`2:Out->${OFF_LIST}`]);
 	});
 	it("a truncated feed doesn't clear everyone", () => {
-		const big = new Map(Array.from({ length: 40 }, (_, i) => e(String(i), "Out")).map((x) => [x.espn_id, x]));
+		const big = new Map(Array.from({ length: 40 }, (_, i) => ({ ...e(String(i), "Out"), missing: 5 })).map((x) => [x.espn_id, x]));
 		expect(diffStatuses(big, [e("0", "Out")], NOW, LAST)).toEqual([]);
+		expect(missingFromFeed(big, [e("0", "Out")])).toEqual([]);
 	});
 	it("a player coming back on the list after leaving it", () => {
 		const p = new Map([e("1", OFF_LIST), e("2", "Out")].map((x) => [x.espn_id, x]));
@@ -110,5 +116,19 @@ describe("SIDELINED", () => {
 	it("covers statuses that take a starter out", () => {
 		for (const s of ["Out", "Doubtful", "Injured Reserve", "Injured Reserve (designated to return)", "Suspension"]) expect(SIDELINED.test(s)).toBe(true);
 		for (const s of ["Questionable", "Active", OFF_LIST]) expect(SIDELINED.test(s)).toBe(false);
+	});
+});
+
+describe("offListCheck: 'off the list' isn't 'healthy' for an IR player", () => {
+	it("Sleeper still has him on IR (Ferguson)", () => {
+		expect(offListCheck("Injured Reserve", { injury: "IR" })).toMatch(/^Not confirmed healthy: Sleeper still lists him IR/);
+		expect(offListCheck("Out", { injury: "Out" })).toMatch(/^Not confirmed healthy/);
+	});
+	it("IR with a clear Sleeper tag is still unconfirmed (activation needs a roster move)", () => {
+		expect(offListCheck("Injured Reserve (designated to return)", {})).toMatch(/^Unconfirmed/);
+	});
+	it("a Questionable player with a clear tag is likely healthy", () => {
+		expect(offListCheck("Questionable", {})).toMatch(/likely healthy/);
+		expect(offListCheck("Questionable", undefined)).toMatch(/No Sleeper match/);
 	});
 });

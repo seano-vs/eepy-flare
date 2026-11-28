@@ -15,6 +15,7 @@ import { poolFetchedAt, weekPool } from "./scoring";
 import { READ_ONLY, fail, fmt, ok } from "./result";
 import { round } from "./scoring";
 import { resolveAvailable } from "./waivers";
+import { feedSummary } from "./status-feed";
 import { injuryOutlooks, playerHistory } from "./injuries/outlook";
 
 type Row = Record<string, unknown>;
@@ -690,6 +691,7 @@ export function registerNflTools(server: McpServer, env: Env): void {
 					...(reports?.week
 						? { injury_reports: { week: reports.week, posted: reports.published.size, not_posted: [...allTeams].filter((t) => !reports.published.has(t)).sort() } }
 						: {}),
+					espn_status_feed: (await feedSummary(nfl.db)) ?? "not synced yet (hourly at :23; the first run records a baseline)",
 					datasets: status,
 					refresh: "hourly; files are only downloaded when they change upstream. A failing dataset keeps its last good data.",
 				});

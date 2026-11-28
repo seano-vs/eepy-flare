@@ -83,12 +83,30 @@ export interface StatusChange extends Omit<StatusEntry, "status"> {
 	at: string;
 }
 
+/** Checks in a row a player must be missing from the feed before he's reported off the list. */
+export const OFF_LIST_AFTER = 2;
+
+export type StoredEntry = StatusEntry & { seen_at?: string | null; /** Consecutive checks missing from the feed. */ missing?: number | null };
+
+/**
+ * Listed players missing from this feed (pure; exported for tests). Empty when the feed looks
+ * truncated (under half the stored injured entries), so a bad fetch can't clear everyone.
+ * "Active" entries leaving the list is routine cleanup and isn't tracked.
+ */
+export function missingFromFeed(prev: Map<string, StoredEntry>, next: StatusEntry[]): StoredEntry[] {
+	const live = new Set(next.map((e) => e.espn_id));
+	const listed = [...prev.values()].filter((p) => p.status !== OFF_LIST && p.status !== "Active");
+	if (next.length < 0.5 * listed.length) return [];
+	return listed.filter((p) => !live.has(p.espn_id));
+}
+
 /**
  * Compare the feed against the stored statuses (pure; exported for tests). A first run (empty
- * `prev`) records a baseline and reports nothing. Players missing from the feed are reported as
- * coming off the list, unless the feed looks truncated (under half the stored entries).
+ * `prev`) records a baseline and reports nothing. A player is reported off the list only after
+ * OFF_LIST_AFTER checks in a row without him: ESPN drops entries briefly (Terrance Ferguson, LAR,
+ * season-ending IR, vanished for one check on Nov 28 2026).
  */
-export function diffStatuses(prev: Map<string, StatusEntry & { seen_at?: string | null }>, next: StatusEntry[], now: string, lastCheck: string | null): StatusChange[] {
+export function diffStatuses(prev: Map<string, StoredEntry>, next: StatusEntry[], now: string, lastCheck: string | null): StatusChange[] {
 	if (!prev.size) return [];
 	const out: StatusChange[] = [];
 	const when = (e: StatusEntry) => (e.espn_date && lastCheck && e.espn_date > lastCheck && e.espn_date <= now ? new Date(e.espn_date).toISOString() : now);
@@ -101,15 +119,10 @@ export function diffStatuses(prev: Map<string, StatusEntry & { seen_at?: string 
 		const { status: _s, ...rest } = e;
 		out.push({ ...rest, from, to: e.status, at: when(e) });
 	}
-	const live = new Set(next.map((e) => e.espn_id));
-	// "Active" entries (back from injury) leaving the list is routine cleanup, not news.
-	const prevListed = [...prev.values()].filter((p) => p.status !== OFF_LIST && p.status !== "Active");
-	if (next.length >= 0.5 * prevListed.length) {
-		for (const p of prevListed) {
-			if (live.has(p.espn_id)) continue;
-			const { status: _s, seen_at: _a, ...rest } = p;
-			out.push({ ...rest, comment: null, from: p.status, to: OFF_LIST, at: now });
-		}
+	for (const p of missingFromFeed(prev, next)) {
+		if ((p.missing ?? 0) + 1 < OFF_LIST_AFTER) continue;
+		const { status: _s, seen_at: _a, missing: _m, ...rest } = p;
+		out.push({ ...rest, comment: null, from: p.status, to: OFF_LIST, at: now });
 	}
 	return out;
 }
@@ -128,27 +141,42 @@ export async function syncStatuses(db: D1Database, players: Pick<PlayerDb, "from
 	const next = parseInjuryFeed(await res.json(), players);
 	if (!next.length) throw new Error("ESPN injuries feed had no fantasy-position entries");
 	await db.batch(DDL.map((s) => db.prepare(s)));
+	const cols = ((await db.prepare("SELECT name FROM pragma_table_info('status_current')").all<{ name: string }>()).results ?? []).map((r) => r.name);
+	if (!cols.includes("missing")) await db.prepare("ALTER TABLE status_current ADD COLUMN missing INTEGER DEFAULT 0").run();
 	const prevRows = (await db.prepare("SELECT * FROM status_current").all<Row>()).results ?? [];
-	const prev = new Map(prevRows.map((r) => [String(r.espn_id), r as unknown as StatusEntry & { seen_at: string | null }]));
+	const prev = new Map(prevRows.map((r) => [String(r.espn_id), r as unknown as StoredEntry]));
 	const lastCheck = (await db.prepare("SELECT value FROM nfl_meta WHERE key = 'status_feed_checked'").first<string>("value").catch(() => null)) ?? null;
 	const now = new Date().toISOString();
 	const changes = diffStatuses(prev, next, now, lastCheck);
+	// Back on the list with the status he had before an "off list" in the last 3 days: say it was a blip.
+	const returning = changes.filter((c) => c.from === OFF_LIST);
+	if (returning.length) {
+		const since = new Date(Date.now() - 3 * 86_400_000).toISOString();
+		const recent = (await db.prepare(`SELECT espn_id, from_status FROM status_changes WHERE to_status = ? AND at >= ? AND espn_id IN (${returning.map(() => "?").join(",")}) ORDER BY at DESC`).bind(OFF_LIST, since, ...returning.map((c) => c.espn_id)).all<Row>()).results ?? [];
+		for (const c of returning) {
+			const r = recent.find((x) => x.espn_id === c.espn_id);
+			if (r && r.from_status === c.to) c.comment = `Back on ESPN's list as ${c.to}: the earlier "${OFF_LIST}" was a feed blip, not a change.${c.comment ? ` ${c.comment}` : ""}`;
+		}
+	}
 	const stmts: D1PreparedStatement[] = [];
+	// Missing this check but not yet reported: count it. Present again: reset.
+	const reported = new Set(changes.filter((c) => c.to === OFF_LIST).map((c) => c.espn_id));
+	for (const p of missingFromFeed(prev, next)) if (!reported.has(p.espn_id)) stmts.push(db.prepare("UPDATE status_current SET missing = COALESCE(missing, 0) + 1 WHERE espn_id = ?").bind(p.espn_id));
 	for (const c of changes) {
 		stmts.push(
 			db
 				.prepare("INSERT INTO status_changes (at, espn_id, sleeper_id, name, pos, team, from_status, to_status, body, side, return_date, comment, espn_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 				.bind(c.at, c.espn_id, c.sleeper_id, c.name, c.pos, c.team, c.from, c.to, c.body, c.side, c.return_date, c.comment, c.espn_date),
 		);
-		if (c.to === OFF_LIST) stmts.push(db.prepare("UPDATE status_current SET status = ?, seen_at = ? WHERE espn_id = ?").bind(OFF_LIST, now, c.espn_id));
+		if (c.to === OFF_LIST) stmts.push(db.prepare("UPDATE status_current SET status = ?, seen_at = ?, missing = 0 WHERE espn_id = ?").bind(OFF_LIST, now, c.espn_id));
 	}
 	// Only rows that moved (status, ESPN update time, team or mapping) are rewritten.
 	for (const e of next) {
 		const p = prev.get(e.espn_id);
-		if (p && p.status === e.status && p.espn_date === e.espn_date && p.team === e.team && p.sleeper_id === e.sleeper_id) continue;
+		if (p && p.status === e.status && p.espn_date === e.espn_date && p.team === e.team && p.sleeper_id === e.sleeper_id && !p.missing) continue;
 		stmts.push(
 			db
-				.prepare("INSERT OR REPLACE INTO status_current (espn_id, sleeper_id, name, pos, team, status, body, side, return_date, comment, espn_date, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				.prepare("INSERT OR REPLACE INTO status_current (espn_id, sleeper_id, name, pos, team, status, body, side, return_date, comment, espn_date, seen_at, missing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
 				.bind(e.espn_id, e.sleeper_id, e.name, e.pos, e.team, e.status, e.body, e.side, e.return_date, e.comment, e.espn_date, now),
 		);
 	}
@@ -188,4 +216,19 @@ export async function currentStatuses(db: D1Database, sleeperIds: string[]): Pro
 		// table not created yet
 	}
 	return out;
+}
+
+/** Feed health for get_nfl_data_status. Null when the feed has never run. */
+export async function feedSummary(db: D1Database): Promise<Record<string, unknown> | null> {
+	try {
+		const checked = await feedCheckedAt(db);
+		if (!checked) return null;
+		const cur = await db.prepare(`SELECT COUNT(*) AS n, SUM(status NOT IN ('Active', ?)) AS injured, SUM(sleeper_id IS NULL AND status NOT IN ('Active', ?)) AS unmatched FROM status_current`).bind(OFF_LIST, OFF_LIST).first<Row>();
+		const day = new Date(Date.now() - 86_400_000).toISOString();
+		const ch = await db.prepare("SELECT COUNT(*) AS n, MAX(at) AS last FROM status_changes WHERE at >= ?").bind(day).first<Row>();
+		const last = await db.prepare("SELECT MAX(at) AS last FROM status_changes").first<string>("last");
+		return { checked_at: checked, tracked: cur?.n ?? 0, injured_listed: cur?.injured ?? 0, unmatched_to_sleeper: cur?.unmatched ?? 0, changes_last_24h: ch?.n ?? 0, last_change_at: last ?? null };
+	} catch {
+		return null;
+	}
 }

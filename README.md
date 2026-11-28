@@ -419,6 +419,14 @@ Since 1.6:
   or by exact name, team and position. On the Nov 28 feed all 75 injured fantasy players matched.
   The first hourly run records a baseline, and changes are kept 60 days. The feed is undocumented, so
   a failed or empty fetch changes nothing and logs an error.
+  1.13.1: a player is reported off the list only after 2 hourly checks in a row without him. ESPN
+  dropped Terrance Ferguson (LAR, season-ending IR) on Nov 28 and the first check called it a change.
+  Every "off list" change carries `off_list_check`. If Sleeper still lists him IR/Out, it reads "not
+  confirmed healthy". An IR, PUP or suspended player with a clear Sleeper tag reads "unconfirmed",
+  since activation takes a roster move. A player who returns within 3 days with the same status is
+  marked as a feed blip. `get_changes` always shows `espn_status_changes` ("none ..." when empty), and
+  `get_nfl_data_status` has `espn_status_feed` (last check, players tracked, injured, unmatched,
+  changes in the last 24h).
 - **Checking the multipliers.** `node scripts/verify-format.mjs --through 9 --band 8` recomputes
   them with no shared code, from Sleeper's weekly stats and from nflverse's raw CSV, prints how
   they move with the starter count, and exits 1 on `--expect QB=1.248` mismatches.

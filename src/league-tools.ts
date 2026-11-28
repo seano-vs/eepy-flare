@@ -12,7 +12,8 @@ import { optimalLineup, round } from "./scoring";
 import { sleeper, type Transaction } from "./sleeper";
 import { diffSnapshots, findSnapshot, parseSince, takeSnapshot } from "./changes";
 import { eastern, leagueStatuses, waiverStatuses, type WaiverStatus } from "./waivers";
-import { SIDELINED, currentStatuses, feedCheckedAt, readChanges } from "./status-feed";
+import { OFF_LIST, OFF_LIST_AFTER, SIDELINED, currentStatuses, feedCheckedAt, readChanges } from "./status-feed";
+import type { Player } from "./players";
 
 export function registerLeagueTools(server: McpServer, env: Env): void {
 	// ------------------------------------------------------------ playoff odds
@@ -300,6 +301,7 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 				const playerChanges = before ? diffSnapshots(before, now, ids) : [];
 				const inScope = new Set(ids);
 				const espnMoves = env.NFL_DB ? (await readChanges(env.NFL_DB, new Date(sinceMs).toISOString()).catch(() => [])).filter((c) => c.sleeper_id && inScope.has(String(c.sleeper_id))) : [];
+				const espnChecked = env.NFL_DB ? await feedCheckedAt(env.NFL_DB) : null;
 				const moves = txs
 					.filter((t) => t.status === "complete" && (t.status_updated ?? t.created) >= sinceMs)
 					.sort((a, b) => (a.status_updated ?? a.created) - (b.status_updated ?? b.created))
@@ -319,9 +321,11 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 					headlines: news
 						.filter(([, n]) => n.length)
 						.map(([id, n]) => ({ player: fmt(lc.ref(id)), news: n.map((x) => newsLine(x)) })),
-					...(espnMoves.length
-						? { espn_status_changes: espnMoves.map((c) => ({ player: fmt(lc.ref(String(c.sleeper_id))), change: `${c.from_status} -> ${c.to_status}`, at: eastern(Date.parse(String(c.at))), ...(c.comment ? { news: c.comment } : {}) })) }
-						: {}),
+					espn_status_changes: espnMoves.length
+						? espnMoves.map((c) => ({ player: fmt(lc.ref(String(c.sleeper_id))), change: `${c.from_status} -> ${c.to_status}`, at: eastern(Date.parse(String(c.at))), ...(c.comment ? { news: c.comment } : {}), ...(c.to_status === OFF_LIST ? { off_list_check: offListCheck(String(c.from_status), lc.players.get(String(c.sleeper_id))) } : {}) }))
+						: espnChecked
+							? `none for ${scope === "league" ? "rostered players" : "your players"} since ${eastern(sinceMs)} (feed checked ${eastern(Date.parse(espnChecked))})`
+							: "ESPN status feed not synced yet",
 					transactions: moves,
 					note: "Injury tags come from the daily players cache, so tag changes show up once a day; game status and practice come from nflverse's report mirror; espn_status_changes come from ESPN's injury feed, checked hourly. For status changes on players nobody rosters, use get_status_changes.",
 				});
@@ -393,6 +397,7 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 						...(c.body ? { injury: [c.side, c.body].filter(Boolean).join(" ") } : {}),
 						...(c.return_date ? { est_return: c.return_date } : {}),
 						...(c.comment ? { news: c.comment } : {}),
+						...(c.to_status === OFF_LIST ? { off_list_check: offListCheck(String(c.from_status), sid ? lc.players.get(sid) : undefined) } : {}),
 						league_status: sid ? (status.get(sid) ?? "unknown") : "not matched to a Sleeper player",
 						...(sid && mine.has(sid) ? { yours: true } : {}),
 						...(nextUp.has(i)
@@ -407,7 +412,8 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 					...(all.length > rows.length && !limit ? { matched_before_filters: all.length } : {}),
 					changes,
 					note:
-						"From ESPN's public injury feed (all NFL teams), compared hourly, so 'at' is ESPN's update time or the hour it was first seen. 'Off injury list' = ESPN dropped him from its list (usually healthy). " +
+						"From ESPN's public injury feed (all NFL teams), compared hourly, so 'at' is ESPN's update time or the hour it was first seen. 'Off injury list' = ESPN dropped him from its list for " + OFF_LIST_AFTER + " hourly checks in a row; " +
+						"off_list_check says whether Sleeper agrees he's healthy (ESPN drops entries briefly, and leaving IR needs a roster move). " +
 						"est_return is ESPN's estimate. Official game status comes from the team's report (get_injury_report); confirm with news before acting.",
 				});
 			} catch (e) {
@@ -427,3 +433,14 @@ function standingRows(lc: LeagueContext, season: Awaited<ReturnType<typeof loadS
 }
 
 
+
+/**
+ * What an "off the list" change means, given Sleeper's view (pure; exported for tests). ESPN
+ * dropping an IR player isn't an activation: that takes a roster move, which Sleeper's tag shows.
+ */
+export function offListCheck(from: string, p: Pick<Player, "injury" | "status"> | undefined): string {
+	const sleeperOut = p?.injury && /^(IR|Out|PUP|Sus|NA|DNR|COV|Doubtful)/i.test(p.injury) ? p.injury : p?.status && /Injured Reserve|Suspended|Physically Unable/i.test(p.status) ? p.status : null;
+	if (sleeperOut) return `Not confirmed healthy: Sleeper still lists him ${sleeperOut}. Treat it as ESPN dropping the entry until news or a roster move says otherwise.`;
+	if (/^(Injured Reserve|Physically Unable|Suspension)/i.test(from)) return "Unconfirmed: leaving IR/PUP/suspension takes a roster move. Sleeper's tag is clear (it updates daily); check news or the team's transactions.";
+	return p ? "Sleeper's tag is clear too: likely healthy." : "No Sleeper match to confirm it.";
+}
