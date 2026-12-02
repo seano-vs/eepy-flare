@@ -352,7 +352,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				const myLeft = remaining(me);
 
 				// Value to this roster (price at value, keep a reserve, let a higher bidder win).
-				const prefs = readPrefs(lc.env, lc.players);
+				const prefs = readPrefs(lc.env);
 				const slots = lc.league.roster_positions.filter((x) => x !== "BN");
 				const lastWeek = lastFantasyWeek(lc.league);
 				const playoffStart = Number(lc.league.settings.playoff_week_start) || 15;
@@ -398,7 +398,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				const dollarsPerPoint = rates.length ? round(quantile(rates, 0.5), 3) : 0.5;
 				const reserve = reserveFor(myLeft, lastWeek - fromWeek);
 				const needsDrop = (me.players ?? []).length - (me.reserve ?? []).length - (me.taxi ?? []).length >= lc.league.roster_positions.length;
-				// Lowest-value droppable player: smallest drop in your best lineup, never an untouchable.
+				// Lowest-value droppable player: smallest drop in your best lineup.
 				// Loss is averaged over the weeks his team plays, so a bye doesn't make a regular look free to cut
 				// (Germie Bernard, Nov 5: 90% of snaps, suggested only because his bye made that week a zero).
 				const playsIn = (id: string) => {
@@ -411,7 +411,6 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				};
 				const dropCandidate = needsDrop
 					? myActive
-							.filter((id) => !prefs.untouchables.has(id))
 							.map((id) => {
 								const plays = playsIn(id);
 								const idx = byWeek.map((_, i) => i).filter((i) => plays[i]);
@@ -551,7 +550,6 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 						rule: "your_max = weekly gain to your best lineup x weeks counted (regular-season weeks left + playoff weeks x your playoff odds, from the first week he'd be yours before his kickoff) x the league's going $/point, capped at remaining minus reserve. If the market goes higher, let it. weeks_counted here is for a claim placed now (processed at the next main run); each player's value_to_you has his own (a free agent added now can count this week).",
 					},
 					...(needsDrop ? { roster_full: true, suggested_drop: dropCandidate ? { player: fmt(lc.ref(dropCandidate.id)), lineup_loss_per_week: round(dropCandidate.loss, 1), over_weeks: dropCandidate.weeks.join(", "), note: "Averaged over the weeks his team plays (byes left out)." } : null } : {}),
-					...(prefs.untouchableNames.length ? { untouchables: prefs.untouchableNames } : {}),
 					weeks: `${from}-${latest}`,
 					claims_in_history: history.length,
 					advice,
@@ -578,7 +576,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				need: z.enum(["QB", "RB", "WR", "TE"]).optional().describe("Only trades that bring you this position."),
 				partner: z.string().optional().describe("Only this team (owner or team name)."),
 				focus: z.enum(["win_now", "balanced", "long_term"]).optional().describe("How to weigh this season vs dynasty value (default from DEFAULT_TRADE_FOCUS, else balanced; long_term needs a dynasty league)."),
-				exclude: z.array(z.string()).max(10).optional().describe("Your players who are off the table (configured untouchables are always excluded)."),
+				exclude: z.array(z.string()).max(10).optional().describe("Your players who are off the table."),
 				shop: z.string().optional().describe("Only trades that move this player of yours."),
 				window: z.enum(["next3", "playoffs"]).optional().describe("Weeks to score lineups on: the next 3 (default) or the fantasy playoff weeks."),
 				limit: z.number().int().min(1).max(15).optional().describe("Trades to return (default 6)."),
@@ -590,7 +588,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				const lc = await LeagueContext.load(env);
 				const me = lc.myRoster();
 				const dynasty = isDynasty(lc.league);
-				const prefs = readPrefs(lc.env, lc.players);
+				const prefs = readPrefs(lc.env);
 				const mode = focus ?? prefs.focus;
 				const slots = lc.league.roster_positions.filter((s) => s !== "BN");
 				const through = Math.max(lc.week, lastFantasyWeek(lc.league));
@@ -610,7 +608,7 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 					if (o == null) return "bubble";
 					return o > 60 ? "contending" : o >= 20 ? "bubble" : "rebuilding";
 				};
-				const excluded = new Set([...(exclude ?? []).map((q) => lc.players.resolve(q).id), ...prefs.untouchables]);
+				const excluded = new Set((exclude ?? []).map((q) => lc.players.resolve(q).id));
 				const shopId = shop ? lc.players.resolve(shop).id : undefined;
 				const repl = current.length ? computeReplacement(current, lc.league.roster_positions, lc.league.total_rosters) : null;
 
@@ -720,7 +718,6 @@ export function registerAdvisorTools(server: McpServer, env: Env): void {
 				return ok({
 					as_of: await asOf(lc, ["projections", "stats", "injury_report", "news", "injury_tags", ...(dynasty ? (["adp"] as const) : [])]),
 					focus: mode,
-					...(prefs.untouchableNames.length ? { untouchables: prefs.untouchableNames } : {}),
 					weeks: `${lc.week}-${through}`,
 					lineup_window: usePlayoffs ? "playoffs" : "next3",
 					projection_window: windowLabel,

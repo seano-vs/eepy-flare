@@ -35,7 +35,7 @@ import { sleeper, type Roster, type Transaction } from "./sleeper";
 export { fmt };
 
 export const SERVER_NAME = "sleeper-fantasy";
-export const SERVER_VERSION = "1.13.1";
+export const SERVER_VERSION = "1.14.0";
 
 /**
  * Server instructions sent to every MCP client. The second half matters as much
@@ -801,7 +801,7 @@ export function createServer(env: Env): McpServer {
 			try {
 				const lc = await ctx();
 				const v = await valuations(lc, players, week, false);
-				const hide = v.dynasty && (focus ?? readPrefs(env, lc.players).focus) === "win_now";
+				const hide = v.dynasty && (focus ?? readPrefs(env).focus) === "win_now";
 				if (hide) v.rows = v.rows.map(withoutDynasty);
 				const byWeek = [...v.rows].sort((a, b) => num(b, "week_pts") - num(a, "week_pts"));
 				const byRos = [...v.rows].sort((a, b) => num(b, "ros_vor") - num(a, "ros_vor"));
@@ -866,7 +866,7 @@ export function createServer(env: Env): McpServer {
 				const computedWeek = kicks.length ? Math.max(lc.week, ...perPlayer.map((w) => w ?? lc.week + 1)) : lc.week;
 				const effWeek = effective_week ?? computedWeek;
 				const v = await valuations(lc, [...give, ...get], effWeek, false);
-				const prefs = readPrefs(env, lc.players);
+				const prefs = readPrefs(env);
 				// Picks only have dynasty value, so a pick trade always shows it.
 				const hide = v.dynasty && (focus ?? prefs.focus) === "win_now" && !give_picks?.length && !get_picks?.length;
 				const g = v.rows.slice(0, give.length);
@@ -883,7 +883,6 @@ export function createServer(env: Env): McpServer {
 				const warnings: string[] = [];
 				for (const p of givePlayers) {
 					if (owned.get(p.id) !== mine.roster_id) warnings.push(`${p.name} is not on ${lc.team(mine.roster_id).owner}'s roster.`);
-					if (mine.roster_id === lc.myRoster().roster_id && prefs.untouchables.has(p.id)) warnings.push(`${p.name} is on your untouchables list.`);
 				}
 				const partnerIds = new Set(getPlayers.map((p) => owned.get(p.id)).filter((x): x is number => x != null));
 				if (partnerIds.size > 1) warnings.push("Players received come from more than one roster.");

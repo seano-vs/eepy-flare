@@ -66,11 +66,10 @@ describe("summaries", () => {
 });
 
 describe("readPrefs", () => {
-	it("resolves untouchables, ignores unknown names and defaults focus", async () => {
+	it("reads the trade focus and defaults to balanced", async () => {
 		const { readPrefs } = await import("../src/prefs");
-		const p = readPrefs({ UNTOUCHABLES: "Amon-Ra St. Brown, Nobody Atall", DEFAULT_TRADE_FOCUS: "win_now" } as unknown as Env, db);
-		expect([...p.untouchables]).toEqual(["5000"]);
-		expect(p.focus).toBe("win_now");
-		expect(readPrefs({} as unknown as Env, db).focus).toBe("balanced");
+		expect(readPrefs({ DEFAULT_TRADE_FOCUS: "win_now" } as unknown as Env).focus).toBe("win_now");
+		expect(readPrefs({ DEFAULT_TRADE_FOCUS: "bogus" } as unknown as Env).focus).toBe("balanced");
+		expect(readPrefs({} as unknown as Env).focus).toBe("balanced");
 	});
 });

@@ -206,7 +206,7 @@ Since 1.2:
   remaining budget minus a reserve (5% per week left, 10–40%). Bids are also shown as a share of
   your remaining budget, with a warning above 20%. `likely_rival_bidders` lists teams that can
   afford the likely bid and would start him. With a full roster, `suggested_drop` is the player
-  whose loss costs your lineup least, never an untouchable. If the market pays more than
+  whose loss costs your lineup least. If the market pays more than
   `your_max`, let it.
 - **Trade finder.** Player value is the average of the next 3 weeks' Sleeper projections under
   league scoring, so byes and current roles count. For every other roster it tries each 1-for-1
@@ -216,11 +216,10 @@ Since 1.2:
   Projections for players flagged as taking a bigger role are discounted toward their recent
   expected points until the usage shows up. Partners are labeled contending (>60% playoff odds),
   bubble (20–60%) or rebuilding (<20%), and how much lineup loss they'll accept depends on it.
-- **Preferences.** `UNTOUCHABLES` (comma-separated names) are never offered in trades or suggested
-  as drops; `DEFAULT_TRADE_FOCUS` (`win_now`, `balanced` or `long_term`) is the default `focus`.
-  Both are vars in `wrangler.jsonc`, so every client and scheduled scan gets them. With win_now,
+- **Preferences.** `DEFAULT_TRADE_FOCUS` (`win_now`, `balanced` or `long_term`) is the default
+  `focus`. It's a var in `wrangler.jsonc`, so every client and scheduled scan gets it. With win_now,
   `compare_players` and `evaluate_trade` leave out dynasty ADP and values (pass `focus` to see
-  them; trades with picks always show them), and giving an untouchable adds a warning.
+  them; trades with picks always show them). To keep players out of `find_trades`, pass `exclude`.
 - **Injury reports.** nflverse mirrors the official report a few times a day, so a team missing
   from it may already have posted: `get_my_roster` (`injury_reports_not_in_nflverse`) and
   `get_injury_report` (`not_in_nflverse_yet`) name those teams and add practice participation
@@ -640,7 +639,10 @@ consent and upstream helpers.
 4. Run `npm run deploy`. In claude.ai, remove the old connector and add the same `/mcp` URL again.
    claude.ai detects that the server needs auth and opens the login.
 
-To switch back to authless, set `AUTH_MODE` to `"none"`. If you use GitHub Enterprise Server, set
+`AUTH_MODE` is the on/off switch: the GitHub code, secrets and allowlist stay in place either way.
+This deployment currently runs with `AUTH_MODE` `"none"` (authless). To switch back to authless, set
+`AUTH_MODE` to `"none"`, and to turn the login back on, set it to `"github"`. Either way, remove
+and re-add the connector in claude.ai so it picks up the change. If you use GitHub Enterprise Server, set
 `GITHUB_URL` and `GITHUB_API_URL` as secrets.
 
 To test locally, run `npm run dev` with the phase 2 values in `.dev.vars`. In MCP Inspector, open
