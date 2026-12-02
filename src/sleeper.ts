@@ -139,6 +139,10 @@ export interface TrendingEntry {
 
 export const sleeper = {
 	state: () => getJson<NflState>(`${SLEEPER_V1}/state/nfl`, 300),
+	/** A user by username or user id (null when there's no such user). */
+	user: (usernameOrId: string) => getJson<unknown>(`${SLEEPER_V1}/user/${enc(usernameOrId)}`, 300),
+	/** A user's NFL leagues for one season. */
+	userLeagues: (userId: string, season: string) => getJson<unknown[]>(`${SLEEPER_V1}/user/${enc(userId)}/leagues/nfl/${enc(season)}`, 300),
 	league: (id: string) => getJson<League>(`${SLEEPER_V1}/league/${enc(id)}`, 300),
 	rosters: (id: string) => getJson<Roster[]>(`${SLEEPER_V1}/league/${enc(id)}/rosters`, 60),
 	users: (id: string) => getJson<LeagueUser[]>(`${SLEEPER_V1}/league/${enc(id)}/users`, 300),

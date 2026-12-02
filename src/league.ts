@@ -12,10 +12,18 @@ export interface Config {
 export function readConfig(env: Env): Config {
 	const leagueId = (env.SLEEPER_LEAGUE_ID ?? "").trim();
 	const userId = (env.SLEEPER_USER_ID ?? "").trim();
-	if (!/^\d+$/.test(leagueId)) {
-		throw new Error("SLEEPER_LEAGUE_ID is not set. Add it under `vars` in wrangler.jsonc (or .dev.vars locally).");
-	}
+	if (!/^\d+$/.test(leagueId)) throw new NotSetUpError();
 	return { leagueId, userId };
+}
+
+export class NotSetUpError extends Error {
+	constructor() {
+		super(
+			"No Sleeper league is set up yet. Call the `setup` tool with the user's Sleeper username (ask them for it): it finds their leagues and saves the one to use, asking which if there are several. " +
+				"(A server admin can instead set SLEEPER_LEAGUE_ID and SLEEPER_USER_ID.)",
+		);
+		this.name = "NotSetUpError";
+	}
 }
 
 export interface TeamInfo {
@@ -106,7 +114,7 @@ export class LeagueContext {
 	/** Roster belonging to the configured user (owner or co-owner). */
 	myRoster(): Roster {
 		const uid = this.config.userId;
-		if (!uid) throw new Error("SLEEPER_USER_ID is not set. Add it under `vars` in wrangler.jsonc.");
+		if (!uid) throw new NotSetUpError();
 		const r = this.rosters.find((x) => x.owner_id === uid || (x.co_owners ?? []).includes(uid));
 		if (!r) throw new Error(`No roster in league ${this.league.league_id} belongs to user ${uid}.`);
 		return r;

@@ -18,6 +18,7 @@ The server says so to every client and points at the assumptions worth checking.
 
 | Tool | What it returns |
 | --- | --- |
+| `setup` | Choose the Sleeper league and team the tools use: by username, picking a league when there are several (saved per GitHub user) |
 | `get_league_settings` | Format, roster slots, playoff/waiver/trade settings (including trade review days) and a scoring summary |
 | `get_rosters` | Every roster with owner, record, PF/PA, starters by slot, bench, IR and taxi |
 | `get_my_roster` | Your roster with this week's projections, the projection-optimal lineup and suggested start/sit swaps |
@@ -512,9 +513,19 @@ any SQL, because the first hourly sync creates the tables. Locally, trigger it w
 `curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=23+*+*+*+*"` under
 `npx wrangler dev --test-scheduled`.
 
-### 3. Set the vars
+### 3. Choose the league: the `setup` tool, or vars
 
-In `wrangler.jsonc`:
+The simplest way needs no config. Connect the server and ask anything. With no league set, every
+tool says to run `setup`. The model asks for your Sleeper username and calls
+`setup(username: "...")`, which looks up your leagues for the current season. With one league it
+saves it. With several it lists them (name, teams, format) and the model asks which, then calls
+`setup(league: "<name or id>")`. The choice is saved in KV, under your GitHub account when
+`AUTH_MODE` is `"github"` (each person who signs in gets their own league), or as one shared setup
+when it's `"none"`. `setup()` with no arguments shows what's in use, and `setup(reset: true)` forgets
+it. Sleeper gives a league a new id each season, so run setup again for a new season.
+
+Server vars win over any saved setup, for every caller. Use them to pin one league (handy for local
+dev and scheduled jobs). In `wrangler.jsonc`:
 
 ```jsonc
 "vars": {
@@ -524,7 +535,9 @@ In `wrangler.jsonc`:
 }
 ```
 
-Both IDs are public, so they're plain vars, not secrets. For local dev you can override them in
+Both IDs are public, so they're plain vars, not secrets. Leave both out to use `setup` instead.
+The hourly job snapshots every league in use, from the vars and each saved setup, for
+`get_changes` (keys `snap:<league>:<hour>`). For local dev you can override them in
 `.dev.vars` (gitignored):
 
 ```sh

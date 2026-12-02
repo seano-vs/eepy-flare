@@ -18,6 +18,7 @@ const { tools } = await client.listTools();
 console.log(`tools (${tools.length}): ${tools.map((t) => t.name).join(", ")}`);
 
 const calls = [
+	["setup", {}],
 	["get_league_settings", {}],
 	["get_rosters", {}],
 	["get_my_roster", {}],

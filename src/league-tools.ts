@@ -293,7 +293,7 @@ export function registerLeagueTools(server: McpServer, env: Env): void {
 				const ids = scope === "league" ? [...lc.ownership().keys()] : (lc.myRoster().players ?? []);
 				const owned = lc.ownership();
 				const [before, now, txs, news] = await Promise.all([
-					findSnapshot(env.PLAYERS, sinceMs),
+					findSnapshot(env.PLAYERS, sinceMs, lc.config.leagueId, [...owned.keys()]),
 					takeSnapshot(lc),
 					Promise.all([lc.week - 1, lc.week].filter((w) => w >= 1).map((w) => sleeper.transactions(lc.config.leagueId, w).catch(() => [] as Transaction[]))).then((x) => x.flat()),
 					Promise.all((lc.myRoster().players ?? []).map(async (id) => [id, await playerNews(id, { limit: 3, maxAgeHours: Math.ceil((Date.now() - sinceMs) / 3_600_000) })] as const)),

@@ -1,0 +1,35 @@
+{
+ "_source": "api.sleeper.app/v1/user/<id>/leagues/nfl/2026 for mctwerkface, 2026-12-02 (trimmed)",
+ "leagues": [
+  {
+   "league_id": "1378157554336559104",
+   "name": "Toxic Trash Talkers",
+   "season": "2026",
+   "total_rosters": 12,
+   "status": "in_season",
+   "settings": {
+    "type": 2
+   },
+   "scoring_settings": {
+    "rec": 1
+   },
+   "roster_positions": [
+    "QB",
+    "RB",
+    "RB",
+    "WR",
+    "WR",
+    "TE",
+    "FLEX",
+    "SUPER_FLEX",
+    "BN",
+    "BN",
+    "BN",
+    "BN",
+    "BN",
+    "BN",
+    "BN"
+   ]
+  }
+ ]
+}

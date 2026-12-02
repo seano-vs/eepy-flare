@@ -3,7 +3,8 @@ import { createMcpHandler } from "agents/mcp/server";
 import { authMode, oauthProviderFor } from "./auth";
 import { syncAll } from "./nflverse/sync";
 import { syncLiveGames } from "./nflverse/live";
-import { refreshPlayers } from "./players";
+import { loadPlayers, refreshPlayers } from "./players";
+import { allSetups, callerFor, envConfigured, envFor, withLeague } from "./setup";
 import { LeagueContext } from "./league";
 import { saveSnapshot } from "./changes";
 import { recordReports } from "./asof";
@@ -12,9 +13,20 @@ import { syncInjuryHistory } from "./injuries/sync";
 import { sleeper } from "./sleeper";
 import { SERVER_NAME, SERVER_VERSION, createServer } from "./tools";
 
-// Stateless Streamable HTTP: a fresh MCP server per request, no Durable Object.
-function mcp(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-	return createMcpHandler(() => createServer(env), mcpOptions(env, new URL(request.url)))(request, env, ctx);
+// Stateless Streamable HTTP: a fresh MCP server per request, no Durable Object. The caller's
+// league comes from the server vars, else their saved setup (src/setup.ts).
+async function mcp(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+	const caller = callerFor(env, (ctx as ExecutionContext<unknown>).props);
+	const resolved = await envFor(env, caller);
+	return createMcpHandler(() => createServer(resolved.env, { caller, baseEnv: env, source: resolved.source }), mcpOptions(env, new URL(request.url)))(request, env, ctx);
+}
+
+/** Every league to snapshot hourly: the server vars' league and each saved setup's (deduplicated). */
+async function leagueEnvs(env: Env): Promise<Env[]> {
+	const out = new Map<string, Env>();
+	if (envConfigured(env)) out.set(String(env.SLEEPER_LEAGUE_ID).trim(), env);
+	for (const s of await allSetups(env.PLAYERS).catch(() => [])) if (!out.has(s.league_id)) out.set(s.league_id, withLeague(env, s.league_id, s.user_id));
+	return [...out.values()];
 }
 
 function site(request: Request, env: Env): Response {
@@ -42,8 +54,8 @@ export default {
 			if (!env.NFL_DB) return;
 			ctx.waitUntil(
 				(async () => {
-					const lc = await LeagueContext.load(env);
-					const r = await syncInjuryHistory(env.NFL_DB, Number(lc.season));
+					const st = await sleeper.state();
+					const r = await syncInjuryHistory(env.NFL_DB, Number(st.league_season ?? st.season));
 					if (r) console.log(`injury history ${r.season}: ${r.episodes} episodes, ${r.listings} listings`);
 				})(),
 			);
@@ -71,21 +83,21 @@ export default {
 					() => null,
 					(e: unknown) => e,
 				);
-				await LeagueContext.load(env)
-					.then((lc) =>
-						Promise.all([
-							saveSnapshot(lc),
-							recordReports(lc),
-							// League-wide status changes from ESPN's injury feed (get_status_changes).
-							env.NFL_DB
-								? syncStatuses(env.NFL_DB, lc.players).then(
-										(r) => console.log(`status feed: ${r.entries} entries, ${r.changes} changes${r.baseline ? " (baseline)" : ""}`),
-										(e) => console.error("status feed failed", e),
-									)
-								: null,
-						]),
-					)
-					.catch((e) => console.error("snapshot failed", e));
+				// Per-league snapshots for get_changes, one per configured league.
+				for (const le of await leagueEnvs(env)) {
+					await LeagueContext.load(le)
+						.then((lc) => Promise.all([saveSnapshot(lc), recordReports(lc)]))
+						.catch((e) => console.error(`snapshot failed for league ${le.SLEEPER_LEAGUE_ID}`, e));
+				}
+				// League-wide status changes from ESPN's injury feed (get_status_changes): NFL-wide, once.
+				if (env.NFL_DB) {
+					await loadPlayers(env.PLAYERS)
+						.then((players) => syncStatuses(env.NFL_DB, players))
+						.then(
+							(r) => console.log(`status feed: ${r.entries} entries, ${r.changes} changes${r.baseline ? " (baseline)" : ""}`),
+							(e) => console.error("status feed failed", e),
+						);
+				}
 				if (sync) throw sync;
 			})(),
 		);

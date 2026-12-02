@@ -21,6 +21,7 @@ import { registerNflTools } from "./nfl-tools";
 import { pickSchema, registerAdvisorTools, valuePicks } from "./advisor";
 import { registerLeagueTools } from "./league-tools";
 import { readPrefs } from "./prefs";
+import { clearSetup, envConfigured, pickLeague, readSetup, sleeperUser, userLeagues, writeSetup, type Caller, type LeagueChoice } from "./setup";
 import { gameWeather, weatherFetchedAt, type GameWeather } from "./weather";
 import { lockTimeline, type LockCandidate, type LockStarter } from "./locks";
 import { clock, eastern, type WaiverStatus } from "./waivers";
@@ -35,7 +36,7 @@ import { sleeper, type Roster, type Transaction } from "./sleeper";
 export { fmt };
 
 export const SERVER_NAME = "sleeper-fantasy";
-export const SERVER_VERSION = "1.14.0";
+export const SERVER_VERSION = "1.15.0";
 
 /**
  * Server instructions sent to every MCP client. The second half matters as much
@@ -44,6 +45,7 @@ export const SERVER_VERSION = "1.14.0";
  */
 export const INSTRUCTIONS =
 	"Read-only tools for one Sleeper fantasy football league (call get_league_settings for its format and scoring). " +
+	"If a tool says no league is set up, ask the user for their Sleeper username and call `setup` with it (it asks which league when there are several). " +
 	"Players can be referenced by name (optionally with team/position, e.g. 'Josh Allen BUF') or Sleeper id. " +
 	"'me' / omitted team means the configured user's roster. Projections are Sleeper's, re-scored with this league's scoring; " +
 	"VOR is value over a replacement-level starter given the league's lineup slots.\n\n" +
@@ -67,11 +69,20 @@ const weekArg = z
 	.optional()
 	.describe("NFL week (1-18). Defaults to the current week.");
 
-export function createServer(env: Env): McpServer {
+export interface SetupContext {
+	/** Who's calling (their saved setup). */
+	caller: Caller;
+	/** The Worker's env before a saved league was filled in. */
+	baseEnv: Env;
+	source: "env" | "setup" | "none";
+}
+
+export function createServer(env: Env, setupCtx?: SetupContext): McpServer {
 	const server = new McpServer(
 		{ name: SERVER_NAME, version: SERVER_VERSION },
 		{ instructions: INSTRUCTIONS },
 	);
+	registerSetupTool(server, setupCtx ?? { caller: { key: "default", label: "this deployment" }, baseEnv: env, source: envConfigured(env) ? "env" : "none" });
 
 	const ctx = () => LeagueContext.load(env);
 
@@ -1147,3 +1158,91 @@ function withComputedRecord<T extends { record: string; pf: number; pa: number }
 	return { ...info, record: rec, pf: computed.pf, pa: computed.pa, ...(rec !== info.record ? { sleeper_record: info.record } : {}) };
 }
 
+
+// ------------------------------------------------------------------ setup
+
+function registerSetupTool(server: McpServer, sc: SetupContext): void {
+	server.registerTool(
+		"setup",
+		{
+			title: "Set up your league",
+			description:
+				"Choose which Sleeper league and team the other tools use. Call it first when a tool says no league is set up, or when the user wants to switch leagues. " +
+				"Pass the user's Sleeper username (or user id): with one league that season it's saved right away; with several, the leagues are listed and you call again with `league` (id or name) after asking the user which. " +
+				"With no arguments it shows the current setup. The setup is saved per signed-in user and remembered across chats.",
+			inputSchema: z.object({
+				username: z.string().optional().describe("Sleeper username or numeric user id."),
+				league: z.string().optional().describe("League id or name (part of the name is fine if it's unique). Uses the saved username when omitted."),
+				season: z.string().optional().describe("NFL season, e.g. '2026'. Default: the current one."),
+				reset: z.boolean().optional().describe("Forget the saved setup."),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+		},
+		async ({ username, league, season, reset }) => {
+			try {
+				const kv = sc.baseEnv.PLAYERS;
+				const envNote = envConfigured(sc.baseEnv)
+					? { server_override: "This server has SLEEPER_LEAGUE_ID set, so every tool uses that league regardless of a saved setup until an admin removes it." }
+					: {};
+				const saved = await readSetup(kv, sc.caller);
+				if (reset) {
+					await clearSetup(kv, sc.caller);
+					return ok({ status: "reset", for: sc.caller.label, ...envNote, note: "Saved setup removed. Call setup with a Sleeper username to choose a league again." });
+				}
+				if (!username && !league) {
+					return ok({
+						for: sc.caller.label,
+						in_use: sc.source === "env" ? "server vars (SLEEPER_LEAGUE_ID / SLEEPER_USER_ID)" : sc.source === "setup" ? "your saved setup" : "nothing yet",
+						...(saved ? { saved } : {}),
+						...(sc.source === "env" ? { league_id: String(sc.baseEnv.SLEEPER_LEAGUE_ID), user_id: String(sc.baseEnv.SLEEPER_USER_ID ?? "") } : {}),
+						...envNote,
+						...(sc.source === "none" ? { next: "Ask the user for their Sleeper username and call setup with it." } : {}),
+					});
+				}
+				const st = await sleeper.state();
+				const yr = (season ?? st.league_season ?? st.season ?? "").trim();
+				const who = username
+					? await sleeperUser(username)
+					: saved
+						? { user_id: saved.user_id, username: saved.username, ...(saved.display_name ? { display_name: saved.display_name } : {}) }
+						: envConfigured(sc.baseEnv) && sc.baseEnv.SLEEPER_USER_ID
+							? await sleeperUser(String(sc.baseEnv.SLEEPER_USER_ID))
+							: null;
+				if (!who) return fail(username ? `No Sleeper user "${username}". Check the spelling (it's the username shown in the Sleeper app, not the team name).` : "Pass username: no Sleeper user is saved yet.");
+				const leagues = await userLeagues(who.user_id, yr);
+				if (!leagues.length) return fail(`${who.username} has no NFL leagues on Sleeper for ${yr}. Pass season if you meant another year.`);
+				let pick: LeagueChoice | undefined;
+				if (league) {
+					const r = pickLeague(leagues, league);
+					if (!r.pick) {
+						return ok({
+							status: "choose_league",
+							user: who.username,
+							season: yr,
+							note: r.matches.length ? `"${league}" matches more than one league: ask which.` : `No league matches "${league}".`,
+							leagues: r.matches.length ? r.matches : leagues,
+						});
+					}
+					pick = r.pick;
+				} else if (leagues.length === 1) pick = leagues[0];
+				else {
+					return ok({ status: "choose_league", user: who.username, season: yr, leagues, next: "Ask the user which league, then call setup again with league set to its name or id." });
+				}
+				const s = { user_id: who.user_id, username: who.username, ...(who.display_name ? { display_name: who.display_name } : {}), league_id: pick!.league_id, league_name: pick!.name, season: pick!.season || yr, saved_at: new Date().toISOString() };
+				await writeSetup(kv, sc.caller, s);
+				return ok({
+					status: "saved",
+					for: sc.caller.label,
+					league: pick,
+					user: who.username,
+					...envNote,
+					note: envConfigured(sc.baseEnv)
+						? "Saved, but the server's SLEEPER_LEAGUE_ID still wins until it's removed."
+						: "Saved. Every tool now uses this league and team, in this chat and later ones. Sleeper gives a league a new id each season: run setup again when the new season's league is created.",
+				});
+			} catch (e) {
+				return fail(e);
+			}
+		},
+	);
+}

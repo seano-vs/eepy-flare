@@ -15,6 +15,8 @@ export interface PlayerState {
 
 export interface Snapshot {
 	at: string;
+	/** League the snapshot is for (absent before 1.15). */
+	league?: string;
 	week: number;
 	players: Record<string, PlayerState>;
 }
@@ -55,30 +57,55 @@ export async function takeSnapshot(lc: LeagueContext): Promise<Snapshot> {
 		if (pool.has(id)) st.proj = round(pool.get(id)!, 1);
 		players[id] = st;
 	}
-	return { at: new Date().toISOString(), week: lc.week, players };
+	return { at: new Date().toISOString(), league: lc.config.leagueId, week: lc.week, players };
 }
 
-/** Hourly from the cron: one snapshot per hour, kept 14 days. */
+/** Hourly from the cron: one snapshot per league per hour, kept 14 days. */
 export async function saveSnapshot(lc: LeagueContext): Promise<void> {
 	const snap = await takeSnapshot(lc);
-	await lc.env.PLAYERS.put(`${PREFIX}${snap.at.slice(0, 13)}`, JSON.stringify(snap), { expirationTtl: TTL });
+	await lc.env.PLAYERS.put(`${PREFIX}${lc.config.leagueId}:${snap.at.slice(0, 13)}`, JSON.stringify(snap), { expirationTtl: TTL });
 }
 
-/** Latest snapshot taken at or before `sinceMs`, else the oldest one kept. */
-export async function findSnapshot(kv: KVNamespace, sinceMs: number): Promise<Snapshot | null> {
-	const keys: string[] = [];
+/**
+ * Pick the key to compare against (pure; exported for tests): the latest at or before `sinceMs`,
+ * else the oldest kept. `keys` are this league's ("snap:<league>:<hour>"); `legacy` are pre-1.15
+ * single-league keys ("snap:<hour>"), used only when this league has none old enough.
+ */
+export function chooseSnapshotKey(keys: string[], legacy: string[], sinceMs: number): { key: string; legacy: boolean } | null {
+	const hour = new Date(sinceMs).toISOString().slice(0, 13);
+	const hourOf = (k: string) => k.slice(-13); // "YYYY-MM-DDTHH" ends every key
+	const pick = (ks: string[]) => {
+		const sorted = [...ks].sort((a, b) => hourOf(a).localeCompare(hourOf(b)));
+		const before = sorted.filter((k) => hourOf(k) <= hour);
+		return { before: before[before.length - 1], oldest: sorted[0] };
+	};
+	const mine = pick(keys);
+	if (mine.before) return { key: mine.before, legacy: false };
+	const old = pick(legacy);
+	if (old.before) return { key: old.before, legacy: true };
+	return mine.oldest ? { key: mine.oldest, legacy: false } : old.oldest ? { key: old.oldest, legacy: true } : null;
+}
+
+/**
+ * This league's snapshot at or before `sinceMs`. A pre-1.15 snapshot (no league recorded) is
+ * used only if most of this league's rostered players are in it, so another league's can't be.
+ */
+export async function findSnapshot(kv: KVNamespace, sinceMs: number, leagueId: string, rostered: string[]): Promise<Snapshot | null> {
+	const all: string[] = [];
 	let cursor: string | undefined;
 	do {
 		const page = await kv.list({ prefix: PREFIX, cursor });
-		keys.push(...page.keys.map((k) => k.name));
+		all.push(...page.keys.map((k) => k.name));
 		cursor = page.list_complete ? undefined : page.cursor;
 	} while (cursor);
-	if (!keys.length) return null;
-	keys.sort();
-	const hour = new Date(sinceMs).toISOString().slice(0, 13);
-	const before = keys.filter((k) => k.slice(PREFIX.length) <= hour);
-	const key = before[before.length - 1] ?? keys[0]!;
-	return kv.get<Snapshot>(key, "json");
+	const mine = all.filter((k) => k.startsWith(`${PREFIX}${leagueId}:`));
+	const legacy = all.filter((k) => /^snap:\d{4}-/.test(k));
+	const choice = chooseSnapshotKey(mine, legacy, sinceMs);
+	if (!choice) return null;
+	const snap = await kv.get<Snapshot>(choice.key, "json");
+	if (!snap || !choice.legacy) return snap;
+	const have = rostered.filter((id) => id in snap.players).length;
+	return rostered.length && have / rostered.length >= 0.8 ? snap : null;
 }
 
 export interface PlayerChange {
